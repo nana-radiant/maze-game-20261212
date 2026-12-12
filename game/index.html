@@ -1,0 +1,2881 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>GILDED LABYRINTH</title>
+<style>
+  *, *::before, *::after {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #06222b;
+    color: #fef9e7;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  #game {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    cursor: default;
+  }
+</style>
+</head>
+<body>
+<canvas id="game" aria-label="Gilded Labyrinth Maze Game"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  // =========================================================================
+  // 1. CONSTANTS, PALETTE & LEVEL METADATA
+  // =========================================================================
+
+  const PALETTE = {
+    bgDeep:       '#06222b',
+    bgPanel:      '#0a3442',
+    bgPanelAlt:   '#0d3f50',
+    bgInset:      '#041920',
+    borderSubtle: '#165a6b',
+    borderBright: '#2dd4bf',
+    borderGold:   '#fbbf24',
+
+    // Walls (bright teal-green with lighter teal tops/highlights)
+    wallShadow:   '#041a22',
+    wallSide:     '#0f8f82',
+    wallFace:     '#14b8a6',
+    wallTop:      '#2dd4bf',
+    wallRim:      '#5eead4',
+    wallSpecular: '#99f6e4',
+
+    // Mint floor tiles with subtle checker + explored tint
+    floorA:       '#0f444a',
+    floorB:       '#134f56',
+    floorVisA:    '#1b676b',
+    floorVisB:    '#207478',
+    floorPip:     '#99f6e4',
+
+    // Warm gold accents & cream text (zero purple, zero orange)
+    goldDark:     '#a17b0c',
+    goldMid:      '#eab308',
+    gold:         '#fbbf24',
+    goldLight:    '#fde68a',
+    goldPale:     '#fef3c7',
+    cream:        '#fef9e7',
+    mintText:     '#a7e3dc',
+    tealBright:   '#5eead4',
+
+    // Minimap colors
+    miniBg:       '#041820',
+    miniWall:     '#14b8a6',
+    miniFloor:    '#a7f3d0',
+    miniVisited:  '#d1fae5',
+  };
+
+  const LEVEL_NAMES = [
+    'The Verdant Gate',
+    'Sunlit Cloister',
+    'Jade Cistern',
+    'Hall of Aureate Mirrors',
+    'The Emerald Vault',
+    'Sovereign Sanctum',
+    'The Gilded Spire',
+    'Crown of the Labyrinth',
+  ];
+
+  const FONT_UI = '"Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif';
+  const FONT_MONO = '"SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace';
+
+  const CELL_WALL = 1;
+  const CELL_FLOOR = 0;
+  const REVEAL_RADIUS = 3; // Chebyshev distance 3 around any visited cell
+  const MOVE_SPEED = 8.8;  // cells per second
+  const STAGED_ANIM_TIME = 1.75; // fixed deterministic clock for ?shot= modes
+
+  const DIRS = [
+    { dx: 0, dy: -1, name: 'up' },
+    { dx: 1, dy: 0,  name: 'right' },
+    { dx: 0, dy: 1,  name: 'down' },
+    { dx: -1, dy: 0, name: 'left' },
+  ];
+
+  // =========================================================================
+  // 2. SEEDED RNG (MULBERRY32) & URL PARAMETER STAGING
+  // =========================================================================
+
+  function mulberry32(seed) {
+    let a = (seed >>> 0) || 1;
+    return function next() {
+      a = (a + 0x6D2B79F5) >>> 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function parseParams() {
+    const params = new URLSearchParams(window.location.search);
+    const rawShot = (params.get('shot') || '').toLowerCase();
+    const shot = ['start', 'play', 'door', 'win'].includes(rawShot) ? rawShot : null;
+    const rawSeed = params.get('seed');
+    const parsedSeed = rawSeed !== null ? parseInt(rawSeed, 10) : NaN;
+    const baseSeed = Number.isFinite(parsedSeed) && parsedSeed >= 0
+      ? (parsedSeed % 1000000)
+      : (shot ? 7 : (Date.now() % 100000));
+    const rawLevel = params.get('level');
+    const parsedLevel = rawLevel !== null ? parseInt(rawLevel, 10) : 1;
+    const level = Number.isFinite(parsedLevel) && parsedLevel >= 1 ? Math.min(parsedLevel, 99) : 1;
+    return { shot, baseSeed, level };
+  }
+
+  function levelTitle(level) {
+    const idx = (level - 1) % LEVEL_NAMES.length;
+    const tier = Math.floor((level - 1) / LEVEL_NAMES.length);
+    const suffix = tier > 0 ? ` ${'I'.repeat(Math.min(tier + 1, 4))}` : '';
+    return `Level ${level} \u00B7 ${LEVEL_NAMES[idx]}${suffix}`;
+  }
+
+  function gridSizeForLevel(level) {
+    const cols = Math.min(41, 25 + (level - 1) * 4);
+    const rows = Math.min(27, 17 + (level - 1) * 2);
+    return {
+      cols: cols % 2 === 1 ? cols : cols - 1,
+      rows: rows % 2 === 1 ? rows : rows - 1,
+    };
+  }
+
+  function gemCountForLevel(level) {
+    return Math.min(20, 10 + (level - 1) * 2);
+  }
+
+  // =========================================================================
+  // 3. PROCEDURAL MAZE GENERATOR (RECURSIVE BACKTRACKER) & BFS PATHFINDING
+  // =========================================================================
+
+  function generateMaze(cols, rows, rng) {
+    const grid = Array.from({ length: rows }, () => new Uint8Array(cols).fill(CELL_WALL));
+    const stack = [{ x: 1, y: 1 }];
+    grid[1][1] = CELL_FLOOR;
+
+    while (stack.length > 0) {
+      const cur = stack[stack.length - 1];
+      const candidates = [];
+      for (const d of DIRS) {
+        const nx = cur.x + d.dx * 2;
+        const ny = cur.y + d.dy * 2;
+        if (nx > 0 && nx < cols - 1 && ny > 0 && ny < rows - 1 && grid[ny][nx] === CELL_WALL) {
+          candidates.push({ x: nx, y: ny, mx: cur.x + d.dx, my: cur.y + d.dy });
+        }
+      }
+      if (candidates.length === 0) {
+        stack.pop();
+        continue;
+      }
+      const pick = candidates[Math.floor(rng() * candidates.length)];
+      grid[pick.my][pick.mx] = CELL_FLOOR;
+      grid[pick.y][pick.x] = CELL_FLOOR;
+      stack.push({ x: pick.x, y: pick.y });
+    }
+    return grid;
+  }
+
+  function bfsDistances(grid, cols, rows, sx, sy, blockedCell = null) {
+    const dist = Array.from({ length: rows }, () => new Int32Array(cols).fill(-1));
+    const parent = Array.from({ length: rows }, () => new Int32Array(cols).fill(-1));
+    const qx = new Int32Array(cols * rows);
+    const qy = new Int32Array(cols * rows);
+    let head = 0;
+    let tail = 0;
+
+    dist[sy][sx] = 0;
+    qx[tail] = sx;
+    qy[tail] = sy;
+    tail++;
+
+    while (head < tail) {
+      const x = qx[head];
+      const y = qy[head];
+      head++;
+      const nextDist = dist[y][x] + 1;
+      for (const d of DIRS) {
+        const nx = x + d.dx;
+        const ny = y + d.dy;
+        if (nx < 0 || nx >= cols || ny < 0 || ny >= rows) continue;
+        if (grid[ny][nx] !== CELL_FLOOR || dist[ny][nx] !== -1) continue;
+        if (blockedCell && nx === blockedCell.x && ny === blockedCell.y) continue;
+        dist[ny][nx] = nextDist;
+        parent[ny][nx] = y * cols + x;
+        qx[tail] = nx;
+        qy[tail] = ny;
+        tail++;
+      }
+    }
+    return { dist, parent };
+  }
+
+  function findPathBFS(grid, cols, rows, sx, sy, tx, ty, blockedCell = null) {
+    if (sx === tx && sy === ty) return [];
+    if (tx < 0 || tx >= cols || ty < 0 || ty >= rows) return null;
+    if (grid[ty][tx] !== CELL_FLOOR) return null;
+    if (blockedCell && tx === blockedCell.x && ty === blockedCell.y) return null;
+
+    const { dist, parent } = bfsDistances(grid, cols, rows, sx, sy, blockedCell);
+    if (dist[ty][tx] === -1) return null;
+
+    const path = [];
+    let cx = tx;
+    let cy = ty;
+    while (!(cx === sx && cy === sy)) {
+      path.push({ x: cx, y: cy });
+      const p = parent[cy][cx];
+      cx = p % cols;
+      cy = Math.floor(p / cols);
+    }
+    path.reverse();
+    return path;
+  }
+
+  function countOpenNeighbors(grid, cols, rows, x, y) {
+    let open = 0;
+    for (const d of DIRS) {
+      const nx = x + d.dx;
+      const ny = y + d.dy;
+      if (nx >= 0 && nx < cols && ny >= 0 && ny < rows && grid[ny][nx] === CELL_FLOOR) {
+        open++;
+      }
+    }
+    return open;
+  }
+
+  // =========================================================================
+  // 4. SYNTHESIZED WEBAUDIO SOUND ENGINE
+  // =========================================================================
+
+  class SoundEngine {
+    constructor() {
+      this.ctx = null;
+      this.enabled = true;
+      this.lastStepAt = 0;
+      this.lastBumpAt = 0;
+    }
+
+    unlock() {
+      if (!this.enabled) return;
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      if (!this.ctx) {
+        try {
+          this.ctx = new AudioCtx();
+        } catch {
+          return;
+        }
+      }
+      if (this.ctx.state === 'suspended') {
+        this.ctx.resume().catch(() => {});
+      }
+    }
+
+    toggle() {
+      this.enabled = !this.enabled;
+      if (this.enabled) {
+        this.unlock();
+        this.click();
+      }
+      return this.enabled;
+    }
+
+    tone(freq, endFreq, duration, type, gainPeak, delay = 0) {
+      if (!this.enabled || !this.ctx || this.ctx.state !== 'running') return;
+      const now = this.ctx.currentTime + delay;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, now);
+      if (endFreq !== freq) {
+        osc.frequency.exponentialRampToValueAtTime(Math.max(20, endFreq), now + duration);
+      }
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(gainPeak, now + Math.min(0.012, duration * 0.25));
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+      osc.connect(gain);
+      gain.connect(this.ctx.destination);
+      osc.start(now);
+      osc.stop(now + duration + 0.02);
+    }
+
+    step() {
+      const nowMs = performance.now();
+      if (nowMs - this.lastStepAt < 95) return;
+      this.lastStepAt = nowMs;
+      this.tone(310, 190, 0.045, 'triangle', 0.035);
+    }
+
+    bump() {
+      const nowMs = performance.now();
+      if (nowMs - this.lastBumpAt < 180) return;
+      this.lastBumpAt = nowMs;
+      this.tone(135, 62, 0.09, 'sawtooth', 0.05);
+      this.tone(95, 50, 0.09, 'triangle', 0.06);
+    }
+
+    click() {
+      this.tone(620, 480, 0.04, 'sine', 0.05);
+    }
+
+    gem(comboIndex = 0) {
+      const base = 740 * Math.pow(1.045, comboIndex % 8);
+      this.tone(base, base * 1.02, 0.14, 'sine', 0.08, 0);
+      this.tone(base * 1.5, base * 1.52, 0.2, 'triangle', 0.065, 0.055);
+    }
+
+    key() {
+      const notes = [523.25, 659.25, 783.99, 1046.5];
+      notes.forEach((n, i) => {
+        this.tone(n, n, 0.22, 'triangle', 0.085, i * 0.065);
+        this.tone(n * 2, n * 2, 0.16, 'sine', 0.035, i * 0.065 + 0.01);
+      });
+      this.unlockPortal(0.28);
+    }
+
+    unlockPortal(delay = 0) {
+      this.tone(392, 523.25, 0.26, 'sine', 0.06, delay);
+      this.tone(587.33, 783.99, 0.34, 'triangle', 0.06, delay + 0.06);
+    }
+
+    win() {
+      const fanfare = [
+        { f: 523.25, d: 0.14, t: 0.0 },
+        { f: 659.25, d: 0.14, t: 0.11 },
+        { f: 783.99, d: 0.16, t: 0.22 },
+        { f: 1046.5, d: 0.42, t: 0.35 },
+        { f: 783.99, d: 0.38, t: 0.35 },
+        { f: 1318.5, d: 0.48, t: 0.48 },
+      ];
+      for (const n of fanfare) {
+        this.tone(n.f, n.f, n.d, 'triangle', 0.085, n.t);
+        this.tone(n.f * 0.5, n.f * 0.5, n.d, 'sine', 0.04, n.t);
+      }
+    }
+  }
+
+  const sfx = new SoundEngine();
+
+  // =========================================================================
+  // 5. GAME STATE, LEVEL SETUP & DETERMINISTIC SHOT STAGING
+  // =========================================================================
+
+  const initialParams = parseParams();
+
+  const state = {
+    mode: 'title', // 'title' | 'playing' | 'paused' | 'win'
+    level: initialParams.level,
+    baseSeed: initialParams.baseSeed,
+    levelSeed: initialParams.baseSeed,
+    shotMode: initialParams.shot,
+    frozenTimer: Boolean(initialParams.shot),
+
+    cols: 25,
+    rows: 17,
+    grid: [],
+    visited: [],
+    explored: [],
+    exploredCount: 0,
+    totalCells: 0,
+
+    start: { x: 1, y: 1 },
+    exit: { x: 23, y: 15 },
+    keyPos: { x: 1, y: 1 },
+    hasKey: false,
+    gems: [], // { x, y, collected }
+    gemsCollected: 0,
+
+    // Player movement & visual interpolation
+    px: 1,
+    py: 1,
+    fromX: 1,
+    fromY: 1,
+    toX: 1,
+    toY: 1,
+    moveT: 1,
+    moving: false,
+    facingAngle: 0,
+    targetAngle: 0,
+    bumpX: 0,
+    bumpY: 0,
+    bumpT: 0,
+    lockShakeT: 0,
+    trail: [], // { x, y }
+
+    // Pathfinding & mouse hover
+    autoPath: [],
+    hoverCell: null,
+    hoverPath: [],
+    queuedDir: null,
+    pressedDirs: [],
+
+    // Scoring & timing
+    steps: 0,
+    elapsed: 0,
+    score: 0,
+    timeBonus: 0,
+    gemBonus: 0,
+    parSteps: 40,
+    parTime: 25,
+    stars: 3,
+
+    // Compass cache
+    compassTarget: 'KEY',
+    compassDist: 0,
+    compassDx: 1,
+    compassDy: 0,
+
+    // Visual effects
+    animClock: initialParams.shot ? STAGED_ANIM_TIME : 0,
+    particles: [],
+    toast: { text: '', timer: 0, accent: PALETTE.gold },
+
+    // Interactive UI elements computed by layout
+    buttons: [],
+    hoveredBtnId: null,
+  };
+
+  function markVisited(x, y) {
+    if (x < 0 || x >= state.cols || y < 0 || y >= state.rows) return;
+    state.visited[y][x] = 1;
+    const minY = Math.max(0, y - REVEAL_RADIUS);
+    const maxY = Math.min(state.rows - 1, y + REVEAL_RADIUS);
+    const minX = Math.max(0, x - REVEAL_RADIUS);
+    const maxX = Math.min(state.cols - 1, x + REVEAL_RADIUS);
+    for (let cy = minY; cy <= maxY; cy++) {
+      for (let cx = minX; cx <= maxX; cx++) {
+        if (!state.explored[cy][cx]) {
+          state.explored[cy][cx] = 1;
+          state.exploredCount++;
+        }
+      }
+    }
+  }
+
+  function revealAllMap() {
+    for (let y = 0; y < state.rows; y++) {
+      for (let x = 0; x < state.cols; x++) {
+        if (!state.explored[y][x]) {
+          state.explored[y][x] = 1;
+          state.exploredCount++;
+        }
+      }
+    }
+  }
+
+  function showToast(msg, duration = 2.1, accent = PALETTE.gold) {
+    state.toast.text = msg;
+    state.toast.timer = duration;
+    state.toast.accent = accent;
+  }
+
+  function updateCompass() {
+    const goal = state.hasKey ? state.exit : state.keyPos;
+    state.compassTarget = state.hasKey ? 'EXIT' : 'KEY';
+    const path = findPathBFS(state.grid, state.cols, state.rows, state.px, state.py, goal.x, goal.y, null);
+    state.compassDist = path ? path.length : Math.abs(goal.x - state.px) + Math.abs(goal.y - state.py);
+    // Point arrow smoothly toward the general target vector (blended with immediate next corridor step)
+    const rawDx = goal.x - state.px;
+    const rawDy = goal.y - state.py;
+    if (path && path.length > 0) {
+      const lookIdx = Math.min(path.length - 1, 3);
+      state.compassDx = path[lookIdx].x - state.px;
+      state.compassDy = path[lookIdx].y - state.py;
+    } else {
+      state.compassDx = rawDx;
+      state.compassDy = rawDy;
+    }
+  }
+
+  function buildLevel(level, baseSeed, preserveMode = null) {
+    state.level = level;
+    state.baseSeed = baseSeed;
+    state.levelSeed = (baseSeed + (level - 1) * 7919) % 1000000;
+    const rng = mulberry32(state.levelSeed + 1337);
+
+    const { cols, rows } = gridSizeForLevel(level);
+    state.cols = cols;
+    state.rows = rows;
+    state.totalCells = cols * rows;
+    state.grid = generateMaze(cols, rows, rng);
+    state.visited = Array.from({ length: rows }, () => new Uint8Array(cols));
+    state.explored = Array.from({ length: rows }, () => new Uint8Array(cols));
+    state.exploredCount = 0;
+
+    state.start = { x: 1, y: 1 };
+    state.exit = { x: cols - 2, y: rows - 2 };
+
+    // BFS from start and exit to place key at a far dead-end-ish cell
+    const fromStart = bfsDistances(state.grid, cols, rows, state.start.x, state.start.y);
+    const fromExit = bfsDistances(state.grid, cols, rows, state.exit.x, state.exit.y);
+
+    const deadEnds = [];
+    const fallbackCells = [];
+    for (let y = 1; y < rows - 1; y++) {
+      for (let x = 1; x < cols - 1; x++) {
+        if (state.grid[y][x] !== CELL_FLOOR) continue;
+        if ((x === state.start.x && y === state.start.y) || (x === state.exit.x && y === state.exit.y)) continue;
+        const ds = fromStart.dist[y][x];
+        const de = fromExit.dist[y][x];
+        if (ds < 6) continue;
+        const score = ds + de * 0.68;
+        const entry = { x, y, ds, de, score };
+        if (countOpenNeighbors(state.grid, cols, rows, x, y) === 1) {
+          deadEnds.push(entry);
+        } else {
+          fallbackCells.push(entry);
+        }
+      }
+    }
+
+    const pool = deadEnds.length > 0 ? deadEnds : fallbackCells;
+    pool.sort((a, b) => b.score - a.score);
+    const topK = Math.min(3, pool.length);
+    const keyPick = pool[Math.floor(rng() * topK)] || { x: cols - 2, y: 1 };
+    state.keyPos = { x: keyPick.x, y: keyPick.y };
+    state.hasKey = false;
+
+    // Par calculation based on optimal BFS start -> key -> exit
+    const fromKey = bfsDistances(state.grid, cols, rows, state.keyPos.x, state.keyPos.y);
+    const dStartKey = Math.max(1, fromStart.dist[state.keyPos.y][state.keyPos.x]);
+    const dKeyExit = Math.max(1, fromKey.dist[state.exit.y][state.exit.x]);
+    state.parSteps = dStartKey + dKeyExit;
+    state.parTime = Math.round((state.parSteps * 0.28 + 8) * 10) / 10;
+
+    // Scatter gems on floor cells away from start, spaced nicely
+    const targetGems = gemCountForLevel(level);
+    const candidates = [];
+    for (let y = 1; y < rows - 1; y++) {
+      for (let x = 1; x < cols - 1; x++) {
+        if (state.grid[y][x] !== CELL_FLOOR) continue;
+        if (x === state.start.x && y === state.start.y) continue;
+        if (x === state.exit.x && y === state.exit.y) continue;
+        if (x === state.keyPos.x && y === state.keyPos.y) continue;
+        if (fromStart.dist[y][x] < 4) continue;
+        candidates.push({ x, y, rand: rng() });
+      }
+    }
+    candidates.sort((a, b) => a.rand - b.rand);
+
+    const gems = [];
+    for (const minGap of [4, 3, 2, 1]) {
+      for (const c of candidates) {
+        if (gems.length >= targetGems) break;
+        if (gems.some((g) => g.x === c.x && g.y === c.y)) continue;
+        const tooClose = gems.some((g) => Math.abs(g.x - c.x) + Math.abs(g.y - c.y) < minGap);
+        if (!tooClose) {
+          gems.push({ x: c.x, y: c.y, collected: false });
+        }
+      }
+    }
+    state.gems = gems;
+    state.gemsCollected = 0;
+
+    // Reset player & metrics
+    state.px = state.start.x;
+    state.py = state.start.y;
+    state.fromX = state.start.x;
+    state.fromY = state.start.y;
+    state.toX = state.start.x;
+    state.toY = state.start.y;
+    state.moveT = 1;
+    state.moving = false;
+    state.facingAngle = 0;
+    state.targetAngle = 0;
+    state.bumpX = 0;
+    state.bumpY = 0;
+    state.bumpT = 0;
+    state.lockShakeT = 0;
+    state.trail = [{ x: state.start.x, y: state.start.y }];
+    state.autoPath = [];
+    state.hoverPath = [];
+    state.queuedDir = null;
+    state.steps = 0;
+    state.elapsed = 0;
+    state.score = 0;
+    state.timeBonus = 0;
+    state.gemBonus = 0;
+    state.stars = 3;
+    state.particles = [];
+    state.toast.timer = 0;
+
+    markVisited(state.start.x, state.start.y);
+    updateCompass();
+
+    if (preserveMode) {
+      state.mode = preserveMode;
+    }
+    if (layout) {
+      layout = computeLayout(viewW, viewH);
+    }
+  }
+
+  function applyShotStaging(shot) {
+    state.shotMode = shot;
+    state.frozenTimer = true;
+    state.animClock = STAGED_ANIM_TIME;
+
+    if (shot === 'start') {
+      state.mode = 'title';
+      // Explore a tiny cluster near start so minimap already shows the mechanic
+      const p = findPathBFS(state.grid, state.cols, state.rows, state.start.x, state.start.y, state.keyPos.x, state.keyPos.y);
+      if (p && p.length > 2) {
+        markVisited(p[0].x, p[0].y);
+        markVisited(p[1].x, p[1].y);
+      }
+      updateCompass();
+      return;
+    }
+
+    const pathToKey = findPathBFS(state.grid, state.cols, state.rows, state.start.x, state.start.y, state.keyPos.x, state.keyPos.y) || [];
+    const pathKeyToExit = findPathBFS(state.grid, state.cols, state.rows, state.keyPos.x, state.keyPos.y, state.exit.x, state.exit.y) || [];
+
+    if (shot === 'play') {
+      state.mode = 'playing';
+      const idx = Math.max(4, Math.min(pathToKey.length - 6, Math.floor(pathToKey.length * 0.45)));
+      const walked = [{ x: state.start.x, y: state.start.y }, ...pathToKey.slice(0, idx + 1)];
+      for (const cell of walked) {
+        markVisited(cell.x, cell.y);
+      }
+
+      // Collect gems near visited area so HUD & map show authentic mid-game progress
+      let collected = 0;
+      for (const g of state.gems) {
+        if (state.explored[g.y][g.x] && collected < 4) {
+          g.collected = true;
+          collected++;
+        }
+      }
+      if (collected < 3) {
+        for (const g of state.gems) {
+          if (!g.collected && collected < 3) {
+            g.collected = true;
+            markVisited(g.x, g.y);
+            collected++;
+          }
+        }
+      }
+      state.gemsCollected = collected;
+
+      const cur = walked[walked.length - 1];
+      const prev = walked[Math.max(0, walked.length - 2)];
+      state.px = cur.x;
+      state.py = cur.y;
+      state.fromX = cur.x;
+      state.fromY = cur.y;
+      state.toX = cur.x;
+      state.toY = cur.y;
+      state.facingAngle = Math.atan2(cur.y - prev.y, cur.x - prev.x);
+      state.targetAngle = state.facingAngle;
+      state.trail = walked.slice(-7);
+
+      // Stage a visible auto-walk dotted path ahead toward the key
+      const aheadEnd = Math.min(pathToKey.length - 1, idx + 9);
+      state.autoPath = pathToKey.slice(idx + 1, aheadEnd + 1);
+
+      state.steps = walked.length - 1 + collected * 3;
+      state.elapsed = Math.round((state.steps * 0.36 + 3.4) * 10) / 10;
+      state.score = state.gemsCollected * 100;
+      updateCompass();
+      return;
+    }
+
+    if (shot === 'door') {
+      state.mode = 'playing';
+      state.hasKey = true;
+
+      // Mark start -> key and key -> near-exit visited
+      markVisited(state.start.x, state.start.y);
+      for (const c of pathToKey) markVisited(c.x, c.y);
+
+      const stopIdx = Math.max(0, pathKeyToExit.length - 4); // 2-3 cells from exit
+      const walkExit = pathKeyToExit.slice(0, stopIdx + 1);
+      for (const c of walkExit) markVisited(c.x, c.y);
+
+      // Collect ~80% of gems and mark their vicinity visited for a well-explored minimap
+      const targetCollect = Math.max(1, Math.round(state.gems.length * 0.8));
+      let collected = 0;
+      for (const g of state.gems) {
+        if (collected < targetCollect) {
+          g.collected = true;
+          markVisited(g.x, g.y);
+          collected++;
+        }
+      }
+      state.gemsCollected = collected;
+
+      const cur = walkExit[walkExit.length - 1] || state.keyPos;
+      const prev = walkExit[Math.max(0, walkExit.length - 2)] || state.keyPos;
+      state.px = cur.x;
+      state.py = cur.y;
+      state.fromX = cur.x;
+      state.fromY = cur.y;
+      state.toX = cur.x;
+      state.toY = cur.y;
+      state.facingAngle = Math.atan2(state.exit.y - cur.y, state.exit.x - cur.x);
+      state.targetAngle = state.facingAngle;
+      state.trail = walkExit.slice(-7);
+      if (state.trail.length < 2) state.trail = [prev, cur];
+
+      // Dotted gold path leading straight into the unlocked exit portal
+      state.autoPath = pathKeyToExit.slice(stopIdx + 1);
+
+      state.steps = pathToKey.length + walkExit.length + 14;
+      state.elapsed = Math.round((state.steps * 0.31 + 2.8) * 10) / 10;
+      state.score = state.gemsCollected * 100 + 250;
+      updateCompass();
+      return;
+    }
+
+    if (shot === 'win') {
+      state.mode = 'win';
+      state.hasKey = true;
+      for (const c of pathToKey) markVisited(c.x, c.y);
+      for (const c of pathKeyToExit) markVisited(c.x, c.y);
+      for (const g of state.gems) {
+        g.collected = true;
+        markVisited(g.x, g.y);
+      }
+      state.gemsCollected = state.gems.length;
+      revealAllMap();
+
+      state.px = state.exit.x;
+      state.py = state.exit.y;
+      state.fromX = state.exit.x;
+      state.fromY = state.exit.y;
+      state.toX = state.exit.x;
+      state.toY = state.exit.y;
+      state.trail = pathKeyToExit.slice(-7);
+      state.autoPath = [];
+      state.steps = Math.round(state.parSteps * 1.12);
+      state.elapsed = Math.round(state.parTime * 0.92 * 10) / 10;
+      computeWinRewards();
+      updateCompass();
+    }
+  }
+
+  function computeWinRewards() {
+    const baseScore = state.gemsCollected * 100 + 250;
+    state.timeBonus = Math.max(50, Math.round((state.parTime * 2.2 - state.elapsed) * 15));
+    state.gemBonus = state.gemsCollected === state.gems.length && state.gems.length > 0 ? 300 : 0;
+    state.score = baseScore + state.timeBonus + state.gemBonus;
+
+    const allGems = state.gemsCollected === state.gems.length;
+    const stepAllowance3 = allGems ? 1.75 : 1.35;
+    if (state.steps <= state.parSteps * stepAllowance3 && state.elapsed <= state.parTime * 1.45) {
+      state.stars = 3;
+    } else if (state.steps <= state.parSteps * 2.0 && state.elapsed <= state.parTime * 2.4) {
+      state.stars = 2;
+    } else {
+      state.stars = 1;
+    }
+  }
+
+  // =========================================================================
+  // 6. PARTICLE SYSTEM
+  // =========================================================================
+
+  function spawnBurst(gridX, gridY, count, colors, speed = 2.6, life = 0.65) {
+    for (let i = 0; i < count; i++) {
+      const ang = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.45;
+      const spd = speed * (0.45 + Math.random() * 0.75);
+      state.particles.push({
+        x: gridX + 0.5,
+        y: gridY + 0.5,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd,
+        size: 3 + Math.random() * 4,
+        color: colors[i % colors.length],
+        life: life * (0.7 + Math.random() * 0.45),
+        maxLife: life,
+        shape: i % 2 === 0 ? 'diamond' : 'circle',
+      });
+    }
+  }
+
+  function updateParticles(dt) {
+    for (let i = state.particles.length - 1; i >= 0; i--) {
+      const p = state.particles[i];
+      p.life -= dt;
+      if (p.life <= 0) {
+        state.particles.splice(i, 1);
+        continue;
+      }
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.vx *= Math.pow(0.18, dt);
+      p.vy *= Math.pow(0.18, dt);
+    }
+  }
+
+  // =========================================================================
+  // 7. INPUT HANDLING (KEYBOARD, MOUSE HOVER/CLICK, UI BUTTONS)
+  // =========================================================================
+
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  let viewW = window.innerWidth;
+  let viewH = window.innerHeight;
+  let dpr = Math.min(window.devicePixelRatio || 1, 2);
+  let layout = null;
+
+  function unfreezeOnInteract() {
+    if (state.frozenTimer) {
+      state.frozenTimer = false;
+      state.shotMode = null;
+    }
+  }
+
+  function startOrTogglePause() {
+    sfx.unlock();
+    unfreezeOnInteract();
+    if (state.mode === 'title') {
+      state.mode = 'playing';
+      sfx.click();
+    } else if (state.mode === 'playing') {
+      state.mode = 'paused';
+      sfx.click();
+    } else if (state.mode === 'paused') {
+      state.mode = 'playing';
+      sfx.click();
+    } else if (state.mode === 'win') {
+      nextLevel();
+    }
+  }
+
+  function restartLevel() {
+    sfx.unlock();
+    unfreezeOnInteract();
+    buildLevel(state.level, state.baseSeed, 'playing');
+    sfx.click();
+    showToast('Level restarted', 1.5, PALETTE.tealBright);
+  }
+
+  function nextLevel() {
+    sfx.unlock();
+    unfreezeOnInteract();
+    buildLevel(state.level + 1, state.baseSeed, 'playing');
+    sfx.click();
+    showToast(levelTitle(state.level), 2.0, PALETTE.gold);
+  }
+
+  function keyToDir(code) {
+    if (code === 'ArrowUp' || code === 'KeyW') return DIRS[0];
+    if (code === 'ArrowRight' || code === 'KeyD') return DIRS[1];
+    if (code === 'ArrowDown' || code === 'KeyS') return DIRS[2];
+    if (code === 'ArrowLeft' || code === 'KeyA') return DIRS[3];
+    return null;
+  }
+
+  window.addEventListener('keydown', (e) => {
+    const preventCodes = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'];
+    if (preventCodes.includes(e.code)) {
+      e.preventDefault();
+    }
+
+    sfx.unlock();
+
+    if (e.code === 'KeyM') {
+      sfx.toggle();
+      showToast(sfx.enabled ? 'Sound ON' : 'Sound OFF', 1.3, PALETTE.tealBright);
+      return;
+    }
+
+    if (e.code === 'KeyR') {
+      restartLevel();
+      return;
+    }
+
+    if (e.code === 'KeyN') {
+      nextLevel();
+      return;
+    }
+
+    if (e.code === 'KeyP' || e.code === 'Escape') {
+      if (state.mode === 'playing' || state.mode === 'paused') {
+        startOrTogglePause();
+      }
+      return;
+    }
+
+    if (e.code === 'Enter' || e.code === 'Space') {
+      if (state.mode === 'title') {
+        startOrTogglePause();
+        return;
+      }
+      if (state.mode === 'paused') {
+        startOrTogglePause();
+        return;
+      }
+      if (state.mode === 'win') {
+        nextLevel();
+        return;
+      }
+    }
+
+    const dir = keyToDir(e.code);
+    if (dir) {
+      unfreezeOnInteract();
+      if (state.mode === 'title') {
+        state.mode = 'playing';
+      }
+      if (state.mode === 'playing') {
+        state.autoPath = [];
+        if (!state.pressedDirs.includes(dir)) {
+          state.pressedDirs.push(dir);
+        }
+        state.queuedDir = dir;
+      }
+    }
+  });
+
+  window.addEventListener('keyup', (e) => {
+    const dir = keyToDir(e.code);
+    if (dir) {
+      state.pressedDirs = state.pressedDirs.filter((d) => d !== dir);
+    }
+  });
+
+  window.addEventListener('blur', () => {
+    state.pressedDirs = [];
+  });
+
+  function screenToMazeCell(mx, my) {
+    if (!layout) return null;
+    const m = layout.mazeGrid;
+    if (mx < m.x || mx >= m.x + m.w || my < m.y || my >= m.y + m.h) return null;
+    const cx = Math.floor((mx - m.x) / m.cell);
+    const cy = Math.floor((my - m.y) / m.cell);
+    if (cx < 0 || cx >= state.cols || cy < 0 || cy >= state.rows) return null;
+    return { x: cx, y: cy };
+  }
+
+  function findButtonAt(mx, my) {
+    for (let i = state.buttons.length - 1; i >= 0; i--) {
+      const b = state.buttons[i];
+      if (mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + b.h) {
+        return b;
+      }
+    }
+    return null;
+  }
+
+  function updateHoverPath() {
+    if (state.mode !== 'playing' || !state.hoverCell) {
+      state.hoverPath = [];
+      return;
+    }
+    const { x, y } = state.hoverCell;
+    if (state.grid[y][x] !== CELL_FLOOR) {
+      state.hoverPath = [];
+      return;
+    }
+    const startX = state.moving ? state.toX : state.px;
+    const startY = state.moving ? state.toY : state.py;
+    const blocked = state.hasKey ? null : state.exit;
+    const p = findPathBFS(state.grid, state.cols, state.rows, startX, startY, x, y, blocked);
+    state.hoverPath = p || [];
+  }
+
+  canvas.addEventListener('mousemove', (e) => {
+    const rect = canvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    const my = e.clientY - rect.top;
+
+    const btn = findButtonAt(mx, my);
+    state.hoveredBtnId = btn ? btn.id : null;
+
+    if (btn) {
+      state.hoverCell = null;
+      state.hoverPath = [];
+      canvas.style.cursor = 'pointer';
+      return;
+    }
+
+    if (state.mode === 'playing') {
+      const cell = screenToMazeCell(mx, my);
+      if (cell && state.grid[cell.y][cell.x] === CELL_FLOOR) {
+        if (!state.hoverCell || state.hoverCell.x !== cell.x || state.hoverCell.y !== cell.y) {
+          state.hoverCell = cell;
+          updateHoverPath();
+        }
+        canvas.style.cursor = 'pointer';
+        return;
+      }
+    }
+
+    state.hoverCell = null;
+    state.hoverPath = [];
+    canvas.style.cursor = 'default';
+  });
+
+  canvas.addEventListener('mouseleave', () => {
+    state.hoverCell = null;
+    state.hoverPath = [];
+    state.hoveredBtnId = null;
+  });
+
+  canvas.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return;
+    sfx.unlock();
+    const rect = canvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    const my = e.clientY - rect.top;
+
+    const btn = findButtonAt(mx, my);
+    if (btn) {
+      btn.onClick();
+      return;
+    }
+
+    if (state.mode !== 'playing') return;
+    const cell = screenToMazeCell(mx, my);
+    if (!cell || state.grid[cell.y][cell.x] !== CELL_FLOOR) return;
+
+    unfreezeOnInteract();
+    const startX = state.moving ? state.toX : state.px;
+    const startY = state.moving ? state.toY : state.py;
+
+    // Clicking locked exit routes up to its doorstep and nudges the lock message
+    if (!state.hasKey && cell.x === state.exit.x && cell.y === state.exit.y) {
+      const fullPath = findPathBFS(state.grid, state.cols, state.rows, startX, startY, cell.x, cell.y, null);
+      if (fullPath && fullPath.length > 1) {
+        state.autoPath = fullPath.slice(0, -1);
+      }
+      state.lockShakeT = 0.45;
+      sfx.bump();
+      showToast('Portal locked \u2014 find the golden key first!', 2.2, PALETTE.gold);
+      return;
+    }
+
+    const blocked = state.hasKey ? null : state.exit;
+    const path = findPathBFS(state.grid, state.cols, state.rows, startX, startY, cell.x, cell.y, blocked);
+    if (path && path.length > 0) {
+      state.autoPath = path;
+      sfx.click();
+    }
+  });
+
+  // =========================================================================
+  // 8. SIMULATION LOOP (SMOOTH MOVEMENT, COLLISION, COLLECTIBLES, WIN)
+  // =========================================================================
+
+  function tryMoveStep(dx, dy) {
+    const nx = state.px + dx;
+    const ny = state.py + dy;
+    state.targetAngle = Math.atan2(dy, dx);
+
+    if (nx < 0 || nx >= state.cols || ny < 0 || ny >= state.rows || state.grid[ny][nx] === CELL_WALL) {
+      state.bumpX = dx * 0.22;
+      state.bumpY = dy * 0.22;
+      state.bumpT = 0.14;
+      sfx.bump();
+      spawnBurst(state.px + dx * 0.4, state.py + dy * 0.4, 4, [PALETTE.wallRim, PALETTE.goldLight], 1.4, 0.28);
+      return false;
+    }
+
+    if (!state.hasKey && nx === state.exit.x && ny === state.exit.y) {
+      state.bumpX = dx * 0.22;
+      state.bumpY = dy * 0.22;
+      state.bumpT = 0.16;
+      state.lockShakeT = 0.5;
+      sfx.bump();
+      showToast('LOCKED \u2014 Collect the golden key to open the portal!', 2.3, PALETTE.gold);
+      return false;
+    }
+
+    state.fromX = state.px;
+    state.fromY = state.py;
+    state.toX = nx;
+    state.toY = ny;
+    state.moveT = 0;
+    state.moving = true;
+    sfx.step();
+    return true;
+  }
+
+  function onArriveCell(x, y) {
+    state.px = x;
+    state.py = y;
+    state.fromX = x;
+    state.fromY = y;
+    state.toX = x;
+    state.toY = y;
+    state.moveT = 1;
+    state.moving = false;
+    state.steps++;
+
+    state.trail.push({ x, y });
+    if (state.trail.length > 9) state.trail.shift();
+
+    markVisited(x, y);
+
+    // Check gem pickup
+    for (const g of state.gems) {
+      if (!g.collected && g.x === x && g.y === y) {
+        g.collected = true;
+        state.gemsCollected++;
+        state.score += 100;
+        sfx.gem(state.gemsCollected - 1);
+        spawnBurst(x, y, 14, [PALETTE.tealBright, PALETTE.gold, PALETTE.goldLight, PALETTE.cream], 3.1, 0.65);
+        showToast(`Gem collected! +100 (${state.gemsCollected}/${state.gems.length})`, 1.5, PALETTE.tealBright);
+      }
+    }
+
+    // Check key pickup
+    if (!state.hasKey && x === state.keyPos.x && y === state.keyPos.y) {
+      state.hasKey = true;
+      state.score += 250;
+      sfx.key();
+      spawnBurst(x, y, 22, [PALETTE.gold, PALETTE.goldLight, PALETTE.cream, PALETTE.tealBright], 3.8, 0.85);
+      spawnBurst(state.exit.x, state.exit.y, 16, [PALETTE.gold, PALETTE.goldLight], 3.2, 0.9);
+      showToast('Golden Key collected! Exit Portal UNLOCKED!', 2.8, PALETTE.gold);
+    }
+
+    updateCompass();
+    updateHoverPath();
+
+    // Check win
+    if (state.hasKey && x === state.exit.x && y === state.exit.y) {
+      state.mode = 'win';
+      state.autoPath = [];
+      state.pressedDirs = [];
+      computeWinRewards();
+      sfx.win();
+      spawnBurst(x, y, 36, [PALETTE.gold, PALETTE.goldLight, PALETTE.tealBright, PALETTE.cream], 4.8, 1.25);
+    }
+  }
+
+  function stepSimulation(dt) {
+    if (!state.frozenTimer) {
+      state.animClock += dt;
+    }
+
+    if (state.toast.timer > 0) {
+      state.toast.timer = Math.max(0, state.toast.timer - dt);
+    }
+    if (state.bumpT > 0) {
+      state.bumpT = Math.max(0, state.bumpT - dt);
+    }
+    if (state.lockShakeT > 0) {
+      state.lockShakeT = Math.max(0, state.lockShakeT - dt);
+    }
+
+    updateParticles(dt);
+
+    // Smooth angle turn
+    let diff = state.targetAngle - state.facingAngle;
+    while (diff > Math.PI) diff -= Math.PI * 2;
+    while (diff < -Math.PI) diff += Math.PI * 2;
+    state.facingAngle += diff * Math.min(1, dt * 18);
+
+    if (state.mode !== 'playing') return;
+
+    if (!state.frozenTimer) {
+      state.elapsed += dt;
+    }
+
+    if (state.moving) {
+      state.moveT += dt * MOVE_SPEED;
+      if (state.moveT >= 1) {
+        const overflow = state.moveT - 1;
+        onArriveCell(state.toX, state.toY);
+        if (state.mode === 'playing') {
+          startNextQueuedMove(overflow);
+        }
+      }
+    } else if (!state.frozenTimer) {
+      startNextQueuedMove(0);
+    }
+  }
+
+  function startNextQueuedMove(overflowT) {
+    // 1. Queued or held keyboard direction
+    let chosenDir = null;
+    if (state.queuedDir) {
+      chosenDir = state.queuedDir;
+      state.queuedDir = null;
+    } else if (state.pressedDirs.length > 0) {
+      chosenDir = state.pressedDirs[state.pressedDirs.length - 1];
+    }
+
+    if (chosenDir) {
+      if (tryMoveStep(chosenDir.dx, chosenDir.dy)) {
+        state.moveT = Math.min(0.45, overflowT);
+      }
+      return;
+    }
+
+    // 2. Click auto-walk path
+    if (state.autoPath.length > 0) {
+      const next = state.autoPath[0];
+      const dx = next.x - state.px;
+      const dy = next.y - state.py;
+      if (Math.abs(dx) + Math.abs(dy) === 1 && tryMoveStep(dx, dy)) {
+        state.autoPath.shift();
+        state.moveT = Math.min(0.45, overflowT);
+      } else {
+        state.autoPath = [];
+      }
+    }
+  }
+
+  // =========================================================================
+  // 9. RESPONSIVE LAYOUT ENGINE
+  // =========================================================================
+
+  function computeLayout(w, h) {
+    const pad = Math.round(Math.max(10, Math.min(18, w * 0.01)));
+    const gap = Math.round(Math.max(10, Math.min(16, w * 0.009)));
+    const topH = Math.round(Math.max(68, Math.min(90, h * 0.086)));
+
+    const topBar = { x: pad, y: pad, w: w - pad * 2, h: topH };
+
+    const bodyY = topBar.y + topBar.h + gap;
+    const bodyH = Math.max(240, h - bodyY - pad);
+    const totalBodyW = w - pad * 2 - gap;
+
+    // Right sidebar ~28% (clamped nicely for narrow or ultrawide windows)
+    const sideW = Math.round(Math.max(320, Math.min(460, totalBodyW * 0.28)));
+    const mazeW = Math.max(320, totalBodyW - sideW);
+
+    const mazePanel = { x: pad, y: bodyY, w: mazeW, h: bodyH };
+    const sidebar = { x: pad + mazeW + gap, y: bodyY, w: sideW, h: bodyH };
+
+    // Maze cell grid centered inside mazePanel
+    const mazePad = Math.round(Math.max(12, Math.min(20, mazeW * 0.016)));
+    const availW = mazePanel.w - mazePad * 2;
+    const availH = mazePanel.h - mazePad * 2;
+    const cell = Math.max(10, Math.floor(Math.min(availW / state.cols, availH / state.rows)));
+    const gridW = cell * state.cols;
+    const gridH = cell * state.rows;
+    const mazeGrid = {
+      x: Math.round(mazePanel.x + (mazePanel.w - gridW) / 2),
+      y: Math.round(mazePanel.y + (mazePanel.h - gridH) / 2),
+      w: gridW,
+      h: gridH,
+      cell,
+    };
+
+    // Sidebar vertical sections (proportional so everything fits cleanly at 1600x1000 and scales)
+    const sGap = Math.round(Math.max(8, Math.min(12, bodyH * 0.013)));
+    const totalSGaps = sGap * 5;
+    const usableH = sidebar.h - totalSGaps;
+    const weights = [0.275, 0.112, 0.155, 0.142, 0.168, 0.148];
+    const heights = weights.map((wt) => Math.floor(usableH * wt));
+    // Give any rounding remainder to minimap
+    const sumH = heights.reduce((a, b) => a + b, 0);
+    heights[0] += usableH - sumH;
+
+    let sy = sidebar.y;
+    const sec = (hh) => {
+      const box = { x: sidebar.x, y: sy, w: sidebar.w, h: hh };
+      sy += hh + sGap;
+      return box;
+    };
+
+    const sideMinimap = sec(heights[0]);
+    const sideCompass = sec(heights[1]);
+    const sideObjectives = sec(heights[2]);
+    const sideLegend = sec(heights[3]);
+    const sideControls = sec(heights[4]);
+    const sideButtons = sec(heights[5]);
+
+    // Scale factor for typography relative to 1600x1000 baseline
+    const uiScale = Math.max(0.76, Math.min(1.12, Math.min(w / 1600, h / 1000)));
+
+    return {
+      w,
+      h,
+      pad,
+      gap,
+      uiScale,
+      topBar,
+      mazePanel,
+      mazeGrid,
+      sidebar,
+      sideMinimap,
+      sideCompass,
+      sideObjectives,
+      sideLegend,
+      sideControls,
+      sideButtons,
+    };
+  }
+
+  function resize() {
+    viewW = window.innerWidth;
+    viewH = window.innerHeight;
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.round(viewW * dpr);
+    canvas.height = Math.round(viewH * dpr);
+    canvas.style.width = `${viewW}px`;
+    canvas.style.height = `${viewH}px`;
+    layout = computeLayout(viewW, viewH);
+  }
+
+  window.addEventListener('resize', resize);
+
+  // =========================================================================
+  // 10. VECTOR ICON & PRIMITIVE DRAWING HELPERS
+  // =========================================================================
+
+  function roundRectPath(x, y, w, h, r) {
+    const rad = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + rad, y);
+    ctx.arcTo(x + w, y, x + w, y + h, rad);
+    ctx.arcTo(x + w, y + h, x, y + h, rad);
+    ctx.arcTo(x, y + h, x, y, rad);
+    ctx.arcTo(x, y, x + w, y, rad);
+    ctx.closePath();
+  }
+
+  function drawPanel(box, fill = PALETTE.bgPanel, stroke = PALETTE.borderSubtle, radius = 12, lineWidth = 1.5) {
+    roundRectPath(box.x, box.y, box.w, box.h, radius);
+    ctx.fillStyle = fill;
+    ctx.fill();
+    if (stroke) {
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = lineWidth;
+      ctx.stroke();
+    }
+  }
+
+  function drawKeyIcon(cx, cy, size, lit = true) {
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(-Math.PI / 8);
+    const s = size;
+
+    // Dark crisp outline for readability
+    ctx.strokeStyle = PALETTE.bgInset;
+    ctx.lineWidth = Math.max(2, s * 0.22);
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    const drawShape = () => {
+      // Bow ring
+      ctx.beginPath();
+      ctx.arc(-s * 0.34, 0, s * 0.28, 0, Math.PI * 2);
+      ctx.stroke();
+      // Shaft
+      ctx.beginPath();
+      ctx.moveTo(-s * 0.06, 0);
+      ctx.lineTo(s * 0.54, 0);
+      // Teeth
+      ctx.moveTo(s * 0.26, 0);
+      ctx.lineTo(s * 0.26, s * 0.24);
+      ctx.moveTo(s * 0.46, 0);
+      ctx.lineTo(s * 0.46, s * 0.28);
+      ctx.stroke();
+    };
+
+    // Outer dark silhouette
+    drawShape();
+
+    // Inner bright gold stroke
+    ctx.strokeStyle = lit ? PALETTE.gold : PALETTE.borderSubtle;
+    ctx.lineWidth = Math.max(1.5, s * 0.14);
+    drawShape();
+
+    // Specular highlight on bow & shaft
+    if (lit) {
+      ctx.strokeStyle = PALETTE.goldLight;
+      ctx.lineWidth = Math.max(1, s * 0.06);
+      ctx.beginPath();
+      ctx.arc(-s * 0.34, 0, s * 0.28, -Math.PI * 0.85, -Math.PI * 0.15);
+      ctx.moveTo(0, -s * 0.03);
+      ctx.lineTo(s * 0.5, -s * 0.03);
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  function drawGemIcon(cx, cy, size) {
+    ctx.save();
+    ctx.translate(cx, cy);
+    const rx = size * 0.42;
+    const ry = size * 0.52;
+
+    // Outer diamond
+    ctx.beginPath();
+    ctx.moveTo(0, -ry);
+    ctx.lineTo(rx, 0);
+    ctx.lineTo(0, ry);
+    ctx.lineTo(-rx, 0);
+    ctx.closePath();
+    ctx.fillStyle = PALETTE.wallTop;
+    ctx.fill();
+    ctx.strokeStyle = PALETTE.bgInset;
+    ctx.lineWidth = Math.max(1.5, size * 0.09);
+    ctx.stroke();
+
+    // Top-left bright mint facet
+    ctx.beginPath();
+    ctx.moveTo(0, -ry);
+    ctx.lineTo(0, 0);
+    ctx.lineTo(-rx, 0);
+    ctx.closePath();
+    ctx.fillStyle = PALETTE.wallSpecular;
+    ctx.fill();
+
+    // Bottom-right teal shadow facet
+    ctx.beginPath();
+    ctx.moveTo(rx, 0);
+    ctx.lineTo(0, ry);
+    ctx.lineTo(0, 0);
+    ctx.closePath();
+    ctx.fillStyle = PALETTE.wallFace;
+    ctx.fill();
+
+    // Golden inner star-core
+    const ir = size * 0.19;
+    ctx.beginPath();
+    ctx.moveTo(0, -ir * 1.15);
+    ctx.lineTo(ir * 0.9, 0);
+    ctx.lineTo(0, ir * 1.15);
+    ctx.lineTo(-ir * 0.9, 0);
+    ctx.closePath();
+    ctx.fillStyle = PALETTE.goldLight;
+    ctx.fill();
+    ctx.strokeStyle = PALETTE.gold;
+    ctx.lineWidth = Math.max(1, size * 0.05);
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  function drawLockIcon(cx, cy, size) {
+    ctx.save();
+    ctx.translate(cx, cy);
+    const w = size * 0.66;
+    const h = size * 0.5;
+    const shackleR = size * 0.21;
+
+    // Shackle
+    ctx.beginPath();
+    ctx.arc(0, -h * 0.35, shackleR, Math.PI, 0);
+    ctx.lineTo(shackleR, -h * 0.05);
+    ctx.moveTo(-shackleR, -h * 0.35);
+    ctx.lineTo(-shackleR, -h * 0.05);
+    ctx.strokeStyle = PALETTE.bgInset;
+    ctx.lineWidth = Math.max(3, size * 0.19);
+    ctx.stroke();
+    ctx.strokeStyle = PALETTE.goldLight;
+    ctx.lineWidth = Math.max(1.8, size * 0.1);
+    ctx.stroke();
+
+    // Body
+    roundRectPath(-w / 2, -h * 0.12, w, h, size * 0.1);
+    ctx.fillStyle = PALETTE.gold;
+    ctx.fill();
+    ctx.strokeStyle = PALETTE.bgInset;
+    ctx.lineWidth = Math.max(1.5, size * 0.08);
+    ctx.stroke();
+
+    // Keyhole
+    ctx.fillStyle = PALETTE.bgInset;
+    ctx.beginPath();
+    ctx.arc(0, h * 0.28, size * 0.085, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillRect(-size * 0.04, h * 0.32, size * 0.08, h * 0.26);
+
+    ctx.restore();
+  }
+
+  function drawStarIcon(cx, cy, outerR, filled = true) {
+    ctx.save();
+    ctx.translate(cx, cy);
+    const innerR = outerR * 0.45;
+    ctx.beginPath();
+    for (let i = 0; i < 10; i++) {
+      const r = i % 2 === 0 ? outerR : innerR;
+      const a = -Math.PI / 2 + (i * Math.PI) / 5;
+      const x = Math.cos(a) * r;
+      const y = Math.sin(a) * r;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.closePath();
+    if (filled) {
+      ctx.fillStyle = PALETTE.gold;
+      ctx.fill();
+      ctx.strokeStyle = PALETTE.goldLight;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      // Subtle top gleam
+      ctx.beginPath();
+      ctx.arc(0, -outerR * 0.12, outerR * 0.22, 0, Math.PI * 2);
+      ctx.fillStyle = PALETTE.goldPale;
+      ctx.fill();
+    } else {
+      ctx.fillStyle = PALETTE.bgInset;
+      ctx.fill();
+      ctx.strokeStyle = PALETTE.borderSubtle;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function drawPortalIcon(cx, cy, radius, clock, unlocked = true) {
+    ctx.save();
+    ctx.translate(cx, cy);
+    const pulse = 0.92 + Math.sin(clock * 3.4) * 0.08;
+
+    // Soft outer halo
+    const grad = ctx.createRadialGradient(0, 0, radius * 0.2, 0, 0, radius * 1.25);
+    grad.addColorStop(0, unlocked ? 'rgba(251, 191, 36, 0.55)' : 'rgba(251, 191, 36, 0.28)');
+    grad.addColorStop(0.65, unlocked ? 'rgba(45, 212, 191, 0.22)' : 'rgba(20, 184, 166, 0.12)');
+    grad.addColorStop(1, 'rgba(6, 34, 43, 0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(0, 0, radius * 1.25, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Outer ring
+    ctx.beginPath();
+    ctx.arc(0, 0, radius * 0.88 * pulse, 0, Math.PI * 2);
+    ctx.fillStyle = unlocked ? PALETTE.bgInset : '#072731';
+    ctx.fill();
+    ctx.strokeStyle = unlocked ? PALETTE.gold : PALETTE.goldDark;
+    ctx.lineWidth = Math.max(2, radius * 0.16);
+    ctx.stroke();
+
+    // Inner bright ring
+    ctx.beginPath();
+    ctx.arc(0, 0, radius * 0.58 * (1.04 - (pulse - 0.92)), 0, Math.PI * 2);
+    ctx.strokeStyle = unlocked ? PALETTE.goldLight : PALETTE.tealBright;
+    ctx.lineWidth = Math.max(1.5, radius * 0.1);
+    ctx.stroke();
+
+    // Rotating 4-point star inside unlocked portal
+    if (unlocked) {
+      ctx.save();
+      ctx.rotate(clock * 1.4);
+      const sr = radius * 0.44;
+      ctx.beginPath();
+      for (let i = 0; i < 8; i++) {
+        const rr = i % 2 === 0 ? sr : sr * 0.36;
+        const a = (i * Math.PI) / 4;
+        if (i === 0) ctx.moveTo(Math.cos(a) * rr, Math.sin(a) * rr);
+        else ctx.lineTo(Math.cos(a) * rr, Math.sin(a) * rr);
+      }
+      ctx.closePath();
+      ctx.fillStyle = PALETTE.goldPale;
+      ctx.fill();
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }
+
+  function drawPlayerIcon(cx, cy, radius, angle) {
+    ctx.save();
+    ctx.translate(cx, cy);
+
+    // Subtle glow
+    const grad = ctx.createRadialGradient(0, 0, radius * 0.2, 0, 0, radius * 1.5);
+    grad.addColorStop(0, 'rgba(253, 230, 138, 0.45)');
+    grad.addColorStop(1, 'rgba(251, 191, 36, 0)');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(0, 0, radius * 1.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Direction nose pointing along angle
+    ctx.save();
+    ctx.rotate(angle);
+    ctx.beginPath();
+    ctx.moveTo(radius * 1.32, 0);
+    ctx.lineTo(radius * 0.42, -radius * 0.56);
+    ctx.lineTo(radius * 0.42, radius * 0.56);
+    ctx.closePath();
+    ctx.fillStyle = PALETTE.gold;
+    ctx.fill();
+    ctx.strokeStyle = PALETTE.bgInset;
+    ctx.lineWidth = Math.max(1.5, radius * 0.16);
+    ctx.stroke();
+    ctx.restore();
+
+    // Explorer orb body
+    ctx.beginPath();
+    ctx.arc(0, 0, radius, 0, Math.PI * 2);
+    ctx.fillStyle = PALETTE.cream;
+    ctx.fill();
+    ctx.strokeStyle = PALETTE.bgInset;
+    ctx.lineWidth = Math.max(2, radius * 0.18);
+    ctx.stroke();
+
+    // Gold inner ring
+    ctx.beginPath();
+    ctx.arc(0, 0, radius * 0.72, 0, Math.PI * 2);
+    ctx.strokeStyle = PALETTE.gold;
+    ctx.lineWidth = Math.max(1.5, radius * 0.16);
+    ctx.stroke();
+
+    // Specular dot
+    ctx.beginPath();
+    ctx.arc(-radius * 0.24, -radius * 0.26, radius * 0.22, 0, Math.PI * 2);
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  function drawCheckbox(x, y, size, checked) {
+    roundRectPath(x, y, size, size, 4);
+    ctx.fillStyle = checked ? PALETTE.gold : PALETTE.bgInset;
+    ctx.fill();
+    ctx.strokeStyle = checked ? PALETTE.goldLight : PALETTE.borderBright;
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+
+    if (checked) {
+      ctx.beginPath();
+      ctx.moveTo(x + size * 0.22, y + size * 0.52);
+      ctx.lineTo(x + size * 0.43, y + size * 0.74);
+      ctx.lineTo(x + size * 0.8, y + size * 0.28);
+      ctx.strokeStyle = PALETTE.bgInset;
+      ctx.lineWidth = 2.4;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.stroke();
+    }
+  }
+
+  function registerButton(id, x, y, w, h, label, variant, onClick) {
+    state.buttons.push({ id, x, y, w, h, label, variant, onClick });
+    const hovered = state.hoveredBtnId === id;
+
+    let fill = PALETTE.bgPanelAlt;
+    let stroke = PALETTE.borderBright;
+    let textCol = PALETTE.cream;
+
+    if (variant === 'primary') {
+      fill = hovered ? PALETTE.goldLight : PALETTE.gold;
+      stroke = PALETTE.goldPale;
+      textCol = PALETTE.bgInset;
+    } else if (variant === 'teal') {
+      fill = hovered ? PALETTE.wallTop : PALETTE.wallFace;
+      stroke = PALETTE.wallRim;
+      textCol = PALETTE.bgInset;
+    } else if (variant === 'muted') {
+      fill = hovered ? '#134e5c' : PALETTE.bgInset;
+      stroke = hovered ? PALETTE.tealBright : PALETTE.borderSubtle;
+      textCol = PALETTE.mintText;
+    } else {
+      fill = hovered ? '#155a6e' : PALETTE.bgPanelAlt;
+      stroke = hovered ? PALETTE.gold : PALETTE.borderBright;
+      textCol = PALETTE.cream;
+    }
+
+    roundRectPath(x, y, w, h, 9);
+    ctx.fillStyle = fill;
+    ctx.fill();
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = hovered ? 2.2 : 1.5;
+    ctx.stroke();
+
+    const fontSize = Math.round(Math.max(13, Math.min(18, h * 0.39)));
+    ctx.font = `700 ${fontSize}px ${FONT_UI}`;
+    ctx.fillStyle = textCol;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label, x + w / 2, y + h / 2 + 0.5);
+  }
+
+  function formatTime(sec) {
+    const clamped = Math.max(0, sec);
+    const mins = Math.floor(clamped / 60);
+    const rem = clamped - mins * 60;
+    const secs = Math.floor(rem);
+    const tenths = Math.floor((rem - secs) * 10);
+    return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${tenths}`;
+  }
+
+  function compassArrowSymbol(dx, dy) {
+    if (dx === 0 && dy === 0) return '\u2605';
+    const angle = Math.atan2(dy, dx);
+    const octant = Math.round(angle / (Math.PI / 4));
+    const map = {
+      0: '\u2192',
+      1: '\u2198',
+      2: '\u2193',
+      3: '\u2199',
+      4: '\u2190',
+      '-4': '\u2190',
+      '-3': '\u2196',
+      '-2': '\u2191',
+      '-1': '\u2197',
+    };
+    return map[octant] || '\u2192';
+  }
+
+  // =========================================================================
+  // 11. RENDERERS: TOP HUD, MAZE, SIDEBAR, OVERLAYS
+  // =========================================================================
+
+  function drawTopBar(L) {
+    const bar = L.topBar;
+    drawPanel(bar, PALETTE.bgPanel, PALETTE.borderSubtle, 12, 1.5);
+
+    // Subtle gold top accent line
+    ctx.fillStyle = PALETTE.gold;
+    roundRectPath(bar.x + 14, bar.y, Math.min(260, bar.w * 0.22), 3, 2);
+    ctx.fill();
+
+    // Left title block
+    const leftX = bar.x + 20;
+    const crestR = Math.round(bar.h * 0.26);
+    const crestX = leftX + crestR;
+    const crestY = bar.y + bar.h / 2;
+
+    // Drawn crest icon (diamond + inner gold frame)
+    ctx.save();
+    ctx.translate(crestX, crestY);
+    ctx.beginPath();
+    ctx.moveTo(0, -crestR);
+    ctx.lineTo(crestR, 0);
+    ctx.lineTo(0, crestR);
+    ctx.lineTo(-crestR, 0);
+    ctx.closePath();
+    ctx.fillStyle = PALETTE.bgInset;
+    ctx.fill();
+    ctx.strokeStyle = PALETTE.gold;
+    ctx.lineWidth = 2.4;
+    ctx.stroke();
+    drawGemIcon(0, 0, crestR * 1.05);
+    ctx.restore();
+
+    const textX = crestX + crestR + 14;
+    const titleSize = Math.round(Math.max(20, Math.min(31, bar.h * 0.36)));
+    const subSize = Math.round(Math.max(13, Math.min(16, bar.h * 0.195)));
+
+    // Right stat chips: TIME, STEPS, GEMS, KEY, SCORE
+    const chipsAreaW = Math.min(bar.w * 0.56, 860);
+    const chipsStartX = bar.x + bar.w - chipsAreaW - 14;
+    const maxTitleW = Math.max(140, chipsStartX - textX - 18);
+
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.font = `800 ${titleSize}px ${FONT_UI}`;
+    ctx.fillStyle = PALETTE.bgInset;
+    ctx.fillText('GILDED LABYRINTH', textX + 1.5, bar.y + bar.h * 0.36 + 1.5, maxTitleW);
+    ctx.fillStyle = PALETTE.gold;
+    ctx.fillText('GILDED LABYRINTH', textX, bar.y + bar.h * 0.36, maxTitleW);
+
+    ctx.font = `600 ${subSize}px ${FONT_UI}`;
+    ctx.fillStyle = PALETTE.tealBright;
+    const subText = `${levelTitle(state.level)}   \u00B7   ${state.cols}\u00D7${state.rows} Maze   \u00B7   Seed #${state.levelSeed}`;
+    ctx.fillText(subText, textX, bar.y + bar.h * 0.72, maxTitleW);
+    const chipGap = 10;
+    const chipCount = 5;
+    const chipW = (chipsAreaW - chipGap * (chipCount - 1)) / chipCount;
+    const chipH = bar.h - 18;
+    const chipY = bar.y + 9;
+
+    const chips = [
+      {
+        label: 'TIME',
+        value: formatTime(state.elapsed),
+        color: PALETTE.cream,
+        border: PALETTE.borderSubtle,
+        bg: PALETTE.bgInset,
+        mono: true,
+        icon: null,
+      },
+      {
+        label: 'STEPS',
+        value: String(state.steps),
+        color: PALETTE.cream,
+        border: PALETTE.borderSubtle,
+        bg: PALETTE.bgInset,
+        mono: true,
+        icon: null,
+      },
+      {
+        label: 'GEMS',
+        value: `${state.gemsCollected}/${state.gems.length}`,
+        color: PALETTE.tealBright,
+        border: state.gemsCollected === state.gems.length && state.gems.length > 0 ? PALETTE.gold : PALETTE.borderSubtle,
+        bg: PALETTE.bgInset,
+        mono: true,
+        icon: 'gem',
+      },
+      {
+        label: 'KEY',
+        value: state.hasKey ? 'HELD' : 'LOCKED',
+        color: state.hasKey ? PALETTE.gold : PALETTE.mintText,
+        border: state.hasKey ? PALETTE.gold : PALETTE.borderSubtle,
+        bg: state.hasKey ? '#1a4236' : PALETTE.bgInset,
+        mono: false,
+        icon: 'key',
+      },
+      {
+        label: 'SCORE',
+        value: state.score.toLocaleString('en-US'),
+        color: PALETTE.goldLight,
+        border: PALETTE.borderGold,
+        bg: PALETTE.bgInset,
+        mono: true,
+        icon: null,
+      },
+    ];
+
+    const labelSize = Math.round(Math.max(11, Math.min(13, chipH * 0.2)));
+    const valSize = Math.round(Math.max(20, Math.min(26, chipH * 0.39)));
+
+    chips.forEach((chip, idx) => {
+      const cx = chipsStartX + idx * (chipW + chipGap);
+      roundRectPath(cx, chipY, chipW, chipH, 9);
+      ctx.fillStyle = chip.bg;
+      ctx.fill();
+      ctx.strokeStyle = chip.border;
+      ctx.lineWidth = chip.border === PALETTE.gold || chip.border === PALETTE.borderGold ? 1.8 : 1.2;
+      ctx.stroke();
+
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.font = `700 ${labelSize}px ${FONT_UI}`;
+      ctx.fillStyle = PALETTE.mintText;
+      ctx.fillText(chip.label, cx + chipW / 2, chipY + chipH * 0.25);
+
+      ctx.font = `800 ${valSize}px ${chip.mono ? FONT_MONO : FONT_UI}`;
+      ctx.fillStyle = chip.color;
+
+      if (chip.icon) {
+        const textW = ctx.measureText(chip.value).width;
+        const iconS = valSize * 0.92;
+        const totalW = iconS + 6 + textW;
+        const startX = cx + (chipW - totalW) / 2;
+        if (chip.icon === 'gem') {
+          drawGemIcon(startX + iconS * 0.45, chipY + chipH * 0.67, iconS);
+        } else if (chip.icon === 'key') {
+          drawKeyIcon(startX + iconS * 0.45, chipY + chipH * 0.67, iconS, state.hasKey);
+        }
+        ctx.textAlign = 'left';
+        ctx.fillText(chip.value, startX + iconS + 5, chipY + chipH * 0.68);
+      } else {
+        ctx.fillText(chip.value, cx + chipW / 2, chipY + chipH * 0.68);
+      }
+    });
+  }
+
+  function drawMaze(L) {
+    drawPanel(L.mazePanel, '#072934', PALETTE.borderSubtle, 12, 1.5);
+
+    const m = L.mazeGrid;
+    const cs = m.cell;
+    const clock = state.animClock;
+
+    // Outer crisp frame around maze grid
+    roundRectPath(m.x - 4, m.y - 4, m.w + 8, m.h + 8, 8);
+    ctx.fillStyle = PALETTE.wallShadow;
+    ctx.fill();
+    ctx.strokeStyle = PALETTE.wallFace;
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // 1. Floor tiles (checker pattern + explored-path tint)
+    for (let y = 0; y < state.rows; y++) {
+      for (let x = 0; x < state.cols; x++) {
+        if (state.grid[y][x] !== CELL_FLOOR) continue;
+        const px = m.x + x * cs;
+        const py = m.y + y * cs;
+        const isEven = (x + y) % 2 === 0;
+        const isVisited = state.visited[y][x] === 1;
+
+        if (isVisited) {
+          ctx.fillStyle = isEven ? PALETTE.floorVisA : PALETTE.floorVisB;
+        } else {
+          ctx.fillStyle = isEven ? PALETTE.floorA : PALETTE.floorB;
+        }
+        ctx.fillRect(px, py, cs, cs);
+
+        // Subtle visited breadcrumb pip so explored path is super crisp
+        if (isVisited) {
+          ctx.fillStyle = 'rgba(253, 230, 138, 0.22)';
+          const pip = Math.max(3, cs * 0.14);
+          ctx.beginPath();
+          ctx.moveTo(px + cs / 2, py + cs / 2 - pip);
+          ctx.lineTo(px + cs / 2 + pip, py + cs / 2);
+          ctx.lineTo(px + cs / 2, py + cs / 2 + pip);
+          ctx.lineTo(px + cs / 2 - pip, py + cs / 2);
+          ctx.closePath();
+          ctx.fill();
+        }
+      }
+    }
+
+    // 2. Start pad
+    {
+      const sx = m.x + state.start.x * cs;
+      const sy = m.y + state.start.y * cs;
+      const pad = Math.max(3, cs * 0.12);
+      roundRectPath(sx + pad, sy + pad, cs - pad * 2, cs - pad * 2, Math.max(4, cs * 0.16));
+      ctx.fillStyle = 'rgba(45, 212, 191, 0.24)';
+      ctx.fill();
+      ctx.strokeStyle = PALETTE.tealBright;
+      ctx.lineWidth = Math.max(1.5, cs * 0.055);
+      ctx.stroke();
+
+      ctx.font = `800 ${Math.max(10, Math.round(cs * 0.34))}px ${FONT_UI}`;
+      ctx.fillStyle = PALETTE.goldLight;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('S', sx + cs / 2, sy + cs / 2 + 0.5);
+    }
+
+    // 3. Rounded 3D teal-green walls with top-face highlight
+    const depth = Math.max(3, Math.round(cs * 0.2));
+    const wallInset = Math.max(0.5, cs * 0.035);
+    const wallRad = Math.max(3, cs * 0.16);
+
+    for (let y = 0; y < state.rows; y++) {
+      for (let x = 0; x < state.cols; x++) {
+        if (state.grid[y][x] !== CELL_WALL) continue;
+        const wx = m.x + x * cs;
+        const wy = m.y + y * cs;
+        const hasFloorBelow = y + 1 < state.rows && state.grid[y + 1][x] === CELL_FLOOR;
+        const hasWallAbove = y > 0 && state.grid[y - 1][x] === CELL_WALL;
+
+        // Cast shadow onto floor tile below
+        if (hasFloorBelow) {
+          ctx.fillStyle = 'rgba(4, 24, 32, 0.42)';
+          ctx.fillRect(wx, wy + cs, cs, Math.max(3, cs * 0.16));
+        }
+
+        // Wall body / side face
+        roundRectPath(wx + wallInset, wy + wallInset, cs - wallInset * 2, cs - wallInset * 2, wallRad);
+        ctx.fillStyle = PALETTE.wallSide;
+        ctx.fill();
+
+        // Raised bright top face (slight 3D block feel)
+        const topH = Math.max(4, cs - wallInset * 2 - depth);
+        roundRectPath(wx + wallInset, wy + wallInset, cs - wallInset * 2, topH, wallRad);
+        ctx.fillStyle = PALETTE.wallFace;
+        ctx.fill();
+
+        // Inner lighter top cap
+        const capInset = wallInset + Math.max(1.5, cs * 0.06);
+        const capW = Math.max(2, cs - capInset * 2);
+        const capH = Math.max(2, topH - Math.max(2, cs * 0.1));
+        roundRectPath(wx + capInset, wy + capInset * 0.8, capW, capH, Math.max(2, wallRad * 0.7));
+        ctx.fillStyle = PALETTE.wallTop;
+        ctx.fill();
+
+        // Bright upper highlight rim (strongest on walls exposed on top)
+        ctx.fillStyle = hasWallAbove ? 'rgba(94, 234, 212, 0.45)' : PALETTE.wallRim;
+        ctx.fillRect(wx + capInset + 2, wy + capInset * 0.8, Math.max(2, capW - 4), Math.max(2, cs * 0.08));
+      }
+    }
+
+    // 4. Hover preview path & hover cell outline
+    if (state.hoverPath.length > 0 && state.mode === 'playing') {
+      ctx.fillStyle = 'rgba(94, 234, 212, 0.48)';
+      for (const c of state.hoverPath) {
+        ctx.beginPath();
+        ctx.arc(m.x + (c.x + 0.5) * cs, m.y + (c.y + 0.5) * cs, Math.max(2.5, cs * 0.1), 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    if (state.hoverCell && state.mode === 'playing') {
+      const hx = m.x + state.hoverCell.x * cs;
+      const hy = m.y + state.hoverCell.y * cs;
+      roundRectPath(hx + 2, hy + 2, cs - 4, cs - 4, Math.max(4, cs * 0.15));
+      ctx.strokeStyle = PALETTE.goldLight;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+
+    // 5. Active click-walk dotted gold path
+    if (state.autoPath.length > 0) {
+      for (let i = 0; i < state.autoPath.length; i++) {
+        const c = state.autoPath[i];
+        const cx = m.x + (c.x + 0.5) * cs;
+        const cy = m.y + (c.y + 0.5) * cs;
+        const isLast = i === state.autoPath.length - 1;
+
+        ctx.beginPath();
+        ctx.arc(cx, cy, Math.max(3, cs * 0.13), 0, Math.PI * 2);
+        ctx.fillStyle = PALETTE.gold;
+        ctx.fill();
+        ctx.strokeStyle = PALETTE.bgInset;
+        ctx.lineWidth = 1.4;
+        ctx.stroke();
+
+        if (isLast) {
+          const ringR = cs * (0.31 + Math.sin(clock * 5) * 0.04);
+          ctx.beginPath();
+          ctx.arc(cx, cy, ringR, 0, Math.PI * 2);
+          ctx.strokeStyle = PALETTE.goldLight;
+          ctx.lineWidth = 2.2;
+          ctx.stroke();
+        }
+      }
+    }
+
+    // 6. Collectible gems
+    for (let i = 0; i < state.gems.length; i++) {
+      const g = state.gems[i];
+      if (g.collected) continue;
+      const gx = m.x + (g.x + 0.5) * cs;
+      const bob = Math.sin(clock * 3.1 + i * 0.9) * cs * 0.06;
+      const gy = m.y + (g.y + 0.5) * cs + bob;
+      drawGemIcon(gx, gy, cs * 0.68);
+    }
+
+    // 7. Golden Key pickup
+    if (!state.hasKey) {
+      const kx = m.x + (state.keyPos.x + 0.5) * cs;
+      const bob = Math.sin(clock * 3.5) * cs * 0.07;
+      const ky = m.y + (state.keyPos.y + 0.5) * cs + bob;
+
+      // Soft golden radial beacon
+      const kg = ctx.createRadialGradient(kx, ky, cs * 0.08, kx, ky, cs * 0.68);
+      kg.addColorStop(0, 'rgba(251, 191, 36, 0.52)');
+      kg.addColorStop(1, 'rgba(251, 191, 36, 0)');
+      ctx.fillStyle = kg;
+      ctx.beginPath();
+      ctx.arc(kx, ky, cs * 0.68, 0, Math.PI * 2);
+      ctx.fill();
+
+      drawKeyIcon(kx, ky, cs * 0.78, true);
+    }
+
+    // 8. Exit Portal & Locked Gate
+    {
+      const ex = m.x + (state.exit.x + 0.5) * cs;
+      const ey = m.y + (state.exit.y + 0.5) * cs;
+      drawPortalIcon(ex, ey, cs * 0.45, clock, state.hasKey);
+
+      if (!state.hasKey) {
+        const shake = state.lockShakeT > 0 ? Math.sin(state.lockShakeT * 55) * 3.5 : 0;
+        const bx = m.x + state.exit.x * cs + shake;
+        const by = m.y + state.exit.y * cs;
+
+        // Vertical gate bars across exit cell
+        ctx.strokeStyle = PALETTE.bgInset;
+        ctx.lineWidth = Math.max(3, cs * 0.11);
+        for (const frac of [0.22, 0.5, 0.78]) {
+          ctx.beginPath();
+          ctx.moveTo(bx + cs * frac, by + 3);
+          ctx.lineTo(bx + cs * frac, by + cs - 3);
+          ctx.stroke();
+        }
+        ctx.strokeStyle = PALETTE.goldLight;
+        ctx.lineWidth = Math.max(1.5, cs * 0.045);
+        for (const frac of [0.22, 0.5, 0.78]) {
+          ctx.beginPath();
+          ctx.moveTo(bx + cs * frac, by + 4);
+          ctx.lineTo(bx + cs * frac, by + cs - 4);
+          ctx.stroke();
+        }
+
+        // Padlock icon centered on gate
+        drawLockIcon(ex + shake, ey + cs * 0.04, cs * 0.54);
+
+        // Crisp floating badge "LOCKED — find the key" near exit (clamped inside mazePanel)
+        const badgeText = 'LOCKED \u2014 find the key';
+        const badgeFont = Math.round(Math.max(12, Math.min(14, L.uiScale * 14)));
+        ctx.font = `700 ${badgeFont}px ${FONT_UI}`;
+        const bw = ctx.measureText(badgeText).width + 20;
+        const bh = 26;
+        const badgeX = Math.min(L.mazePanel.x + L.mazePanel.w - bw - 10, Math.max(L.mazePanel.x + 10, ex - bw + cs * 0.5));
+        const badgeY = Math.max(L.mazePanel.y + 10, by - bh - 6);
+
+        roundRectPath(badgeX, badgeY, bw, bh, 7);
+        ctx.fillStyle = PALETTE.bgInset;
+        ctx.fill();
+        ctx.strokeStyle = PALETTE.gold;
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+
+        ctx.fillStyle = PALETTE.goldLight;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(badgeText, badgeX + bw / 2, badgeY + bh / 2 + 0.5);
+      } else {
+        // Unlocked beacon pill
+        const badgeText = 'EXIT OPEN';
+        const badgeFont = Math.round(Math.max(12, Math.min(14, L.uiScale * 13.5)));
+        ctx.font = `800 ${badgeFont}px ${FONT_UI}`;
+        const bw = ctx.measureText(badgeText).width + 18;
+        const bh = 24;
+        const badgeX = Math.min(L.mazePanel.x + L.mazePanel.w - bw - 10, ex - bw * 0.5);
+        const badgeY = Math.max(L.mazePanel.y + 10, m.y + state.exit.y * cs - bh - 6);
+
+        roundRectPath(badgeX, badgeY, bw, bh, 7);
+        ctx.fillStyle = PALETTE.gold;
+        ctx.fill();
+        ctx.fillStyle = PALETTE.bgInset;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(badgeText, badgeX + bw / 2, badgeY + bh / 2 + 0.5);
+      }
+    }
+
+    // 9. Player soft trail + Explorer Orb
+    {
+      const ease = state.moving ? (state.moveT < 0.5 ? 2 * state.moveT * state.moveT : 1 - Math.pow(-2 * state.moveT + 2, 2) / 2) : 1;
+      const bumpFrac = state.bumpT > 0 ? Math.sin((state.bumpT / 0.14) * Math.PI) : 0;
+      const vx = (state.moving ? state.fromX + (state.toX - state.fromX) * ease : state.px) + state.bumpX * bumpFrac;
+      const vy = (state.moving ? state.fromY + (state.toY - state.fromY) * ease : state.py) + state.bumpY * bumpFrac;
+
+      // Soft explorer trail
+      for (let i = 0; i < state.trail.length; i++) {
+        const t = state.trail[i];
+        const frac = (i + 1) / (state.trail.length + 1);
+        ctx.beginPath();
+        ctx.arc(m.x + (t.x + 0.5) * cs, m.y + (t.y + 0.5) * cs, cs * (0.1 + frac * 0.16), 0, Math.PI * 2);
+        ctx.fillStyle = `rgba(253, 230, 138, ${(frac * 0.34).toFixed(3)})`;
+        ctx.fill();
+      }
+
+      const bob = Math.sin(clock * 4.5) * cs * 0.04;
+      const px = m.x + (vx + 0.5) * cs;
+      const py = m.y + (vy + 0.5) * cs + bob;
+      drawPlayerIcon(px, py, cs * 0.35, state.facingAngle);
+    }
+
+    // 10. Particles
+    for (const p of state.particles) {
+      const alpha = Math.max(0, Math.min(1, p.life / p.maxLife));
+      const sx = m.x + p.x * cs;
+      const sy = m.y + p.y * cs;
+      const sz = p.size * (0.45 + alpha * 0.65);
+
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = p.color;
+      if (p.shape === 'diamond') {
+        ctx.beginPath();
+        ctx.moveTo(sx, sy - sz);
+        ctx.lineTo(sx + sz, sy);
+        ctx.lineTo(sx, sy + sz);
+        ctx.lineTo(sx - sz, sy);
+        ctx.closePath();
+        ctx.fill();
+      } else {
+        ctx.beginPath();
+        ctx.arc(sx, sy, sz * 0.7, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // 11. Floating Toast Notification (top center of maze panel)
+    if (state.toast.timer > 0 && state.mode === 'playing') {
+      const alpha = Math.min(1, state.toast.timer * 2.2);
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.font = `700 15px ${FONT_UI}`;
+      const tw = ctx.measureText(state.toast.text).width + 32;
+      const th = 34;
+      const tx = L.mazePanel.x + (L.mazePanel.w - tw) / 2;
+      const ty = L.mazePanel.y + 14;
+      roundRectPath(tx, ty, tw, th, 9);
+      ctx.fillStyle = PALETTE.bgInset;
+      ctx.fill();
+      ctx.strokeStyle = state.toast.accent;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.fillStyle = PALETTE.cream;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(state.toast.text, tx + tw / 2, ty + th / 2 + 0.5);
+      ctx.restore();
+    }
+  }
+
+  function drawSidebar(L) {
+    const s = L.uiScale;
+    const headFont = Math.round(Math.max(13, Math.min(16, 15.5 * s)));
+    const bodyFont = Math.round(Math.max(13, Math.min(16, 15.5 * s)));
+
+    // --- 1. MINIMAP PANEL ---
+    {
+      const box = L.sideMinimap;
+      drawPanel(box, PALETTE.bgPanel, PALETTE.borderSubtle, 12, 1.5);
+
+      const pct = Math.round((state.exploredCount / Math.max(1, state.totalCells)) * 100);
+      ctx.font = `800 ${headFont}px ${FONT_UI}`;
+      ctx.fillStyle = PALETTE.tealBright;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('MINIMAP \u2014 fills as you explore', box.x + 14, box.y + 20);
+
+      ctx.font = `700 ${Math.max(13, headFont - 1)}px ${FONT_MONO}`;
+      ctx.fillStyle = PALETTE.goldLight;
+      ctx.textAlign = 'right';
+      ctx.fillText(`${pct}%`, box.x + box.w - 14, box.y + 20);
+
+      // Minimap inner viewport
+      const mapPadX = 12;
+      const mapTop = box.y + 34;
+      const mapBox = {
+        x: box.x + mapPadX,
+        y: mapTop,
+        w: box.w - mapPadX * 2,
+        h: box.h - 44,
+      };
+      roundRectPath(mapBox.x, mapBox.y, mapBox.w, mapBox.h, 8);
+      ctx.fillStyle = PALETTE.miniBg;
+      ctx.fill();
+      ctx.strokeStyle = PALETTE.borderSubtle;
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+
+      const mc = Math.max(2, Math.floor(Math.min((mapBox.w - 10) / state.cols, (mapBox.h - 10) / state.rows)));
+      const mw = mc * state.cols;
+      const mh = mc * state.rows;
+      const mx0 = Math.round(mapBox.x + (mapBox.w - mw) / 2);
+      const my0 = Math.round(mapBox.y + (mapBox.h - mh) / 2);
+
+      // Draw ONLY explored cells
+      for (let y = 0; y < state.rows; y++) {
+        for (let x = 0; x < state.cols; x++) {
+          if (!state.explored[y][x]) continue;
+          if (state.grid[y][x] === CELL_WALL) {
+            ctx.fillStyle = PALETTE.miniWall;
+          } else {
+            ctx.fillStyle = state.visited[y][x] ? PALETTE.miniVisited : PALETTE.miniFloor;
+          }
+          ctx.fillRect(mx0 + x * mc, my0 + y * mc, mc, mc);
+        }
+      }
+
+      // Minimap gems (once explored)
+      for (const g of state.gems) {
+        if (g.collected || !state.explored[g.y][g.x]) continue;
+        ctx.fillStyle = PALETTE.wallFace;
+        ctx.beginPath();
+        ctx.arc(mx0 + (g.x + 0.5) * mc, my0 + (g.y + 0.5) * mc, Math.max(2, mc * 0.34), 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Minimap Key marker (once explored & uncollected)
+      if (!state.hasKey && state.explored[state.keyPos.y][state.keyPos.x]) {
+        const kx = mx0 + (state.keyPos.x + 0.5) * mc;
+        const ky = my0 + (state.keyPos.y + 0.5) * mc;
+        ctx.beginPath();
+        ctx.arc(kx, ky, Math.max(4, mc * 0.68), 0, Math.PI * 2);
+        ctx.fillStyle = PALETTE.gold;
+        ctx.fill();
+        ctx.strokeStyle = PALETTE.bgInset;
+        ctx.lineWidth = 1.4;
+        ctx.stroke();
+      }
+
+      // Minimap Exit marker (once explored)
+      if (state.explored[state.exit.y][state.exit.x]) {
+        const ex = mx0 + (state.exit.x + 0.5) * mc;
+        const ey = my0 + (state.exit.y + 0.5) * mc;
+        ctx.beginPath();
+        ctx.arc(ex, ey, Math.max(4.5, mc * 0.72), 0, Math.PI * 2);
+        ctx.fillStyle = state.hasKey ? PALETTE.goldLight : PALETTE.bgInset;
+        ctx.fill();
+        ctx.strokeStyle = PALETTE.gold;
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      }
+
+      // Minimap Player gold dot
+      {
+        const px = mx0 + (state.px + 0.5) * mc;
+        const py = my0 + (state.py + 0.5) * mc;
+        ctx.beginPath();
+        ctx.arc(px, py, Math.max(4, mc * 0.66), 0, Math.PI * 2);
+        ctx.fillStyle = PALETTE.gold;
+        ctx.fill();
+        ctx.strokeStyle = PALETTE.bgInset;
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(px, py, Math.max(1.8, mc * 0.28), 0, Math.PI * 2);
+        ctx.fillStyle = PALETTE.cream;
+        ctx.fill();
+      }
+    }
+
+    // --- 2. COMPASS / DIRECTION HINT PANEL ---
+    {
+      const box = L.sideCompass;
+      drawPanel(box, PALETTE.bgPanelAlt, state.hasKey ? PALETTE.borderBright : PALETTE.borderGold, 12, 1.8);
+
+      // Compass dial on left
+      const dialR = Math.min(28, box.h * 0.35);
+      const dialX = box.x + 18 + dialR;
+      const dialY = box.y + box.h / 2;
+
+      ctx.beginPath();
+      ctx.arc(dialX, dialY, dialR, 0, Math.PI * 2);
+      ctx.fillStyle = PALETTE.bgInset;
+      ctx.fill();
+      ctx.strokeStyle = state.hasKey ? PALETTE.tealBright : PALETTE.gold;
+      ctx.lineWidth = 2.2;
+      ctx.stroke();
+
+      // Compass cardinal ticks
+      ctx.strokeStyle = PALETTE.borderSubtle;
+      ctx.lineWidth = 1.4;
+      for (let i = 0; i < 4; i++) {
+        const a = (i * Math.PI) / 2;
+        ctx.beginPath();
+        ctx.moveTo(dialX + Math.cos(a) * (dialR - 5), dialY + Math.sin(a) * (dialR - 5));
+        ctx.lineTo(dialX + Math.cos(a) * (dialR - 1), dialY + Math.sin(a) * (dialR - 1));
+        ctx.stroke();
+      }
+
+      // Rotating compass needle
+      const needleAngle = Math.atan2(state.compassDy, state.compassDx);
+      ctx.save();
+      ctx.translate(dialX, dialY);
+      ctx.rotate(needleAngle);
+      ctx.beginPath();
+      ctx.moveTo(dialR * 0.72, 0);
+      ctx.lineTo(-dialR * 0.22, -dialR * 0.28);
+      ctx.lineTo(-dialR * 0.1, 0);
+      ctx.lineTo(-dialR * 0.22, dialR * 0.28);
+      ctx.closePath();
+      ctx.fillStyle = state.hasKey ? PALETTE.tealBright : PALETTE.gold;
+      ctx.fill();
+      ctx.restore();
+
+      const tx = dialX + dialR + 16;
+      const arrow = compassArrowSymbol(state.compassDx, state.compassDy);
+      const mainSize = Math.round(Math.max(18, Math.min(24, box.h * 0.27)));
+      const subSize = Math.round(Math.max(13, Math.min(15.5, box.h * 0.175)));
+
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.font = `800 ${mainSize}px ${FONT_UI}`;
+
+      if (state.mode === 'win') {
+        ctx.fillStyle = PALETTE.gold;
+        ctx.fillText('\u2605 PORTAL REACHED', tx, box.y + box.h * 0.36);
+        ctx.font = `600 ${subSize}px ${FONT_UI}`;
+        ctx.fillStyle = PALETTE.tealBright;
+        ctx.fillText('Labyrinth conquered!', tx, box.y + box.h * 0.70);
+      } else if (!state.hasKey) {
+        ctx.fillStyle = PALETTE.gold;
+        ctx.fillText(`${arrow} KEY  ${state.compassDist} cells`, tx, box.y + box.h * 0.36);
+        ctx.font = `600 ${subSize}px ${FONT_UI}`;
+        ctx.fillStyle = PALETTE.mintText;
+        ctx.fillText('Retrieve key to unlock exit', tx, box.y + box.h * 0.70);
+      } else {
+        ctx.fillStyle = PALETTE.tealBright;
+        ctx.fillText(`${arrow} EXIT  ${state.compassDist} cells`, tx, box.y + box.h * 0.36);
+        ctx.font = `600 ${subSize}px ${FONT_UI}`;
+        ctx.fillStyle = PALETTE.goldLight;
+        ctx.fillText('Portal unlocked \u2014 escape now!', tx, box.y + box.h * 0.70);
+      }
+    }
+
+    // --- 3. OBJECTIVES CHECKLIST ---
+    {
+      const box = L.sideObjectives;
+      drawPanel(box, PALETTE.bgPanel, PALETTE.borderSubtle, 12, 1.5);
+
+      ctx.font = `800 ${headFont}px ${FONT_UI}`;
+      ctx.fillStyle = PALETTE.tealBright;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('OBJECTIVES', box.x + 14, box.y + 19);
+
+      const items = [
+        {
+          done: state.hasKey,
+          label: 'Find the golden key',
+          badge: state.hasKey ? 'DONE' : 'ACTIVE',
+          badgeCol: state.hasKey ? PALETTE.gold : PALETTE.goldLight,
+        },
+        {
+          done: state.gemsCollected === state.gems.length && state.gems.length > 0,
+          label: `Collect gems (${state.gemsCollected}/${state.gems.length})`,
+          badge: `+${state.gemsCollected * 100}`,
+          badgeCol: PALETTE.tealBright,
+        },
+        {
+          done: state.mode === 'win',
+          label: 'Reach the exit portal',
+          badge: state.mode === 'win' ? 'DONE' : (state.hasKey ? 'OPEN' : 'LOCKED'),
+          badgeCol: state.mode === 'win' || state.hasKey ? PALETTE.gold : PALETTE.mintText,
+        },
+      ];
+
+      const startY = box.y + 38;
+      const rowH = (box.h - 46) / 3;
+      const cbSize = Math.max(15, Math.min(18, rowH * 0.62));
+
+      items.forEach((it, idx) => {
+        const ry = startY + idx * rowH + rowH / 2;
+        drawCheckbox(box.x + 14, ry - cbSize / 2, cbSize, it.done);
+
+        ctx.font = `600 ${bodyFont}px ${FONT_UI}`;
+        ctx.fillStyle = it.done ? PALETTE.goldLight : PALETTE.cream;
+        ctx.textAlign = 'left';
+        ctx.fillText(it.label, box.x + 14 + cbSize + 10, ry + 0.5);
+
+        ctx.font = `700 ${Math.max(12, bodyFont - 2)}px ${FONT_MONO}`;
+        ctx.fillStyle = it.badgeCol;
+        ctx.textAlign = 'right';
+        ctx.fillText(it.badge, box.x + box.w - 14, ry + 0.5);
+      });
+    }
+
+    // --- 4. LEGEND ---
+    {
+      const box = L.sideLegend;
+      drawPanel(box, PALETTE.bgPanel, PALETTE.borderSubtle, 12, 1.5);
+
+      ctx.font = `800 ${headFont}px ${FONT_UI}`;
+      ctx.fillStyle = PALETTE.tealBright;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('LEGEND', box.x + 14, box.y + 19);
+
+      const entries = [
+        { type: 'player', label: 'Explorer' },
+        { type: 'key',    label: 'Golden Key' },
+        { type: 'gem',    label: 'Gem (+100)' },
+        { type: 'portal', label: 'Exit Portal' },
+        { type: 'wall',   label: 'Maze Wall' },
+        { type: 'path',   label: 'Click Path' },
+      ];
+
+      const colW = (box.w - 28) / 2;
+      const startY = box.y + 36;
+      const rowH = (box.h - 44) / 3;
+
+      entries.forEach((entry, idx) => {
+        const col = idx % 2;
+        const row = Math.floor(idx / 2);
+        const ex = box.x + 14 + col * colW;
+        const ey = startY + row * rowH + rowH / 2;
+        const ix = ex + 12;
+
+        if (entry.type === 'player') {
+          drawPlayerIcon(ix, ey, 8.5, 0);
+        } else if (entry.type === 'key') {
+          drawKeyIcon(ix, ey, 19, true);
+        } else if (entry.type === 'gem') {
+          drawGemIcon(ix, ey, 19);
+        } else if (entry.type === 'portal') {
+          drawPortalIcon(ix, ey, 9.5, state.animClock, true);
+        } else if (entry.type === 'wall') {
+          roundRectPath(ix - 9, ey - 8, 18, 16, 4);
+          ctx.fillStyle = PALETTE.wallSide;
+          ctx.fill();
+          roundRectPath(ix - 9, ey - 8, 18, 12, 4);
+          ctx.fillStyle = PALETTE.wallTop;
+          ctx.fill();
+          ctx.fillStyle = PALETTE.wallRim;
+          ctx.fillRect(ix - 7, ey - 7, 14, 2);
+        } else if (entry.type === 'path') {
+          for (const ox of [-7, 0, 7]) {
+            ctx.beginPath();
+            ctx.arc(ix + ox, ey, 3.2, 0, Math.PI * 2);
+            ctx.fillStyle = PALETTE.gold;
+            ctx.fill();
+          }
+        }
+
+        ctx.font = `600 ${bodyFont}px ${FONT_UI}`;
+        ctx.fillStyle = PALETTE.cream;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(entry.label, ex + 30, ey + 0.5);
+      });
+    }
+
+    // --- 5. CONTROLS ---
+    {
+      const box = L.sideControls;
+      drawPanel(box, PALETTE.bgPanel, PALETTE.borderSubtle, 12, 1.5);
+
+      ctx.font = `800 ${headFont}px ${FONT_UI}`;
+      ctx.fillStyle = PALETTE.tealBright;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('CONTROLS', box.x + 14, box.y + 19);
+
+      const rows = [
+        { key: 'WASD / Arrows', desc: 'Move smoothly (hold)' },
+        { key: 'Click Floor',   desc: 'BFS auto-walk path' },
+        { key: 'P / Esc  \u00B7  R', desc: 'Pause  \u00B7  Restart' },
+        { key: 'N  \u00B7  M',     desc: 'Next level  \u00B7  Mute SFX' },
+      ];
+
+      const startY = box.y + 35;
+      const rowH = (box.h - 42) / rows.length;
+      const keyFont = Math.max(12, bodyFont - 2);
+      const pillW = Math.min(138, box.w * 0.36);
+
+      rows.forEach((r, idx) => {
+        const ry = startY + idx * rowH + rowH / 2;
+        const ph = Math.max(19, Math.min(24, rowH * 0.78));
+        roundRectPath(box.x + 14, ry - ph / 2, pillW, ph, 5);
+        ctx.fillStyle = PALETTE.bgInset;
+        ctx.fill();
+        ctx.strokeStyle = PALETTE.borderSubtle;
+        ctx.lineWidth = 1.1;
+        ctx.stroke();
+
+        ctx.font = `700 ${keyFont}px ${FONT_MONO}`;
+        ctx.fillStyle = PALETTE.goldLight;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(r.key, box.x + 14 + pillW / 2, ry + 0.5);
+
+        ctx.font = `600 ${bodyFont}px ${FONT_UI}`;
+        ctx.fillStyle = PALETTE.cream;
+        ctx.textAlign = 'left';
+        ctx.fillText(r.desc, box.x + 14 + pillW + 10, ry + 0.5, box.w - pillW - 36);
+      });
+    }
+
+    // --- 6. CLICKABLE BUTTONS (2x2 GRID) ---
+    {
+      const box = L.sideButtons;
+      drawPanel(box, PALETTE.bgPanel, PALETTE.borderSubtle, 12, 1.5);
+
+      const pad = 10;
+      const bGap = 8;
+      const bw = (box.w - pad * 2 - bGap) / 2;
+      const bh = (box.h - pad * 2 - bGap) / 2;
+
+      const playLabel = state.mode === 'playing' ? 'PAUSE' : (state.mode === 'paused' ? 'RESUME' : 'START');
+      const playVariant = state.mode === 'playing' ? 'default' : 'primary';
+
+      registerButton(
+        'btn-play',
+        box.x + pad,
+        box.y + pad,
+        bw,
+        bh,
+        playLabel,
+        playVariant,
+        () => startOrTogglePause()
+      );
+      registerButton(
+        'btn-restart',
+        box.x + pad + bw + bGap,
+        box.y + pad,
+        bw,
+        bh,
+        'RESTART',
+        'default',
+        () => restartLevel()
+      );
+      registerButton(
+        'btn-next',
+        box.x + pad,
+        box.y + pad + bh + bGap,
+        bw,
+        bh,
+        'NEXT LEVEL',
+        state.mode === 'win' ? 'primary' : 'teal',
+        () => nextLevel()
+      );
+      registerButton(
+        'btn-sound',
+        box.x + pad + bw + bGap,
+        box.y + pad + bh + bGap,
+        bw,
+        bh,
+        sfx.enabled ? 'SOUND: ON' : 'SOUND: OFF',
+        sfx.enabled ? 'default' : 'muted',
+        () => {
+          sfx.toggle();
+        }
+      );
+    }
+  }
+
+  function drawTitleOverlay(L) {
+    const mp = L.mazePanel;
+    // Slight dim ONLY over the maze panel so maze, HUD, and minimap stay vividly visible!
+    roundRectPath(mp.x, mp.y, mp.w, mp.h, 12);
+    ctx.fillStyle = 'rgba(4, 24, 32, 0.56)';
+    ctx.fill();
+
+    const cw = Math.min(620, mp.w - 64);
+    const ch = Math.min(440, mp.h - 60);
+    const cx = Math.round(mp.x + (mp.w - cw) / 2);
+    const cy = Math.round(mp.y + (mp.h - ch) / 2);
+
+    // Card shadow
+    roundRectPath(cx + 6, cy + 8, cw, ch, 16);
+    ctx.fillStyle = 'rgba(2, 12, 16, 0.58)';
+    ctx.fill();
+
+    // Card frame
+    roundRectPath(cx, cy, cw, ch, 16);
+    ctx.fillStyle = 'rgba(10, 52, 66, 0.96)';
+    ctx.fill();
+    ctx.strokeStyle = PALETTE.gold;
+    ctx.lineWidth = 2.6;
+    ctx.stroke();
+
+    // Inner gold hairline
+    roundRectPath(cx + 8, cy + 8, cw - 16, ch - 16, 11);
+    ctx.strokeStyle = 'rgba(251, 191, 36, 0.35)';
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+
+    // Top emblem trio: Gem - Key - Portal
+    const iconY = cy + 52;
+    drawGemIcon(cx + cw / 2 - 64, iconY, 30);
+    drawKeyIcon(cx + cw / 2, iconY, 38, true);
+    drawPortalIcon(cx + cw / 2 + 64, iconY, 17, state.animClock, true);
+
+    // Title
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = `900 ${Math.round(Math.min(42, cw * 0.072))}px ${FONT_UI}`;
+    ctx.fillStyle = PALETTE.bgInset;
+    ctx.fillText('GILDED LABYRINTH', cx + cw / 2 + 2, cy + 106 + 2);
+    ctx.fillStyle = PALETTE.gold;
+    ctx.fillText('GILDED LABYRINTH', cx + cw / 2, cy + 106);
+
+    // One-line pitch
+    ctx.font = `600 17px ${FONT_UI}`;
+    ctx.fillStyle = PALETTE.tealBright;
+    ctx.fillText('Chart the labyrinth, claim the golden key, and unlock the portal.', cx + cw / 2, cy + 144);
+
+    // Instruction box inside overlay
+    const ibox = { x: cx + 32, y: cy + 168, w: cw - 64, h: 142 };
+    roundRectPath(ibox.x, ibox.y, ibox.w, ibox.h, 10);
+    ctx.fillStyle = PALETTE.bgInset;
+    ctx.fill();
+    ctx.strokeStyle = PALETTE.borderSubtle;
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+
+    const lines = [
+      'Move with WASD or Arrow keys (hold for smooth gliding).',
+      'Click any floor tile to auto-walk the shortest BFS route.',
+      'Your minimap reveals cells as you explore; follow the compass.',
+      'Grab gems (+100) and the Golden Key to open the exit gate.',
+    ];
+    ctx.textAlign = 'left';
+    ctx.font = `600 15.5px ${FONT_UI}`;
+    lines.forEach((line, i) => {
+      const ly = ibox.y + 26 + i * 30;
+      ctx.fillStyle = PALETTE.gold;
+      ctx.fillText('\u25C6', ibox.x + 18, ly);
+      ctx.fillStyle = PALETTE.cream;
+      ctx.fillText(line, ibox.x + 38, ly);
+    });
+
+    // Prompt hint
+    ctx.textAlign = 'center';
+    ctx.font = `700 15px ${FONT_UI}`;
+    ctx.fillStyle = PALETTE.goldLight;
+    ctx.fillText('Press ENTER / SPACE or click START to begin', cx + cw / 2, cy + ch - 96);
+
+    // Big START button
+    const btnW = 240;
+    const btnH = 52;
+    registerButton(
+      'overlay-start',
+      cx + (cw - btnW) / 2,
+      cy + ch - 74,
+      btnW,
+      btnH,
+      'START EXPEDITION',
+      'primary',
+      () => startOrTogglePause()
+    );
+  }
+
+  function drawPauseOverlay(L) {
+    const mp = L.mazePanel;
+    roundRectPath(mp.x, mp.y, mp.w, mp.h, 12);
+    ctx.fillStyle = 'rgba(4, 24, 32, 0.58)';
+    ctx.fill();
+
+    const cw = Math.min(440, mp.w - 60);
+    const ch = 250;
+    const cx = Math.round(mp.x + (mp.w - cw) / 2);
+    const cy = Math.round(mp.y + (mp.h - ch) / 2);
+
+    roundRectPath(cx, cy, cw, ch, 16);
+    ctx.fillStyle = 'rgba(10, 52, 66, 0.96)';
+    ctx.fill();
+    ctx.strokeStyle = PALETTE.tealBright;
+    ctx.lineWidth = 2.4;
+    ctx.stroke();
+
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = `900 34px ${FONT_UI}`;
+    ctx.fillStyle = PALETTE.gold;
+    ctx.fillText('PAUSED', cx + cw / 2, cy + 56);
+
+    ctx.font = `600 16px ${FONT_UI}`;
+    ctx.fillStyle = PALETTE.mintText;
+    ctx.fillText(`${levelTitle(state.level)}  \u00B7  Timer halted`, cx + cw / 2, cy + 96);
+    ctx.fillText('Press P, Esc, or Enter to resume', cx + cw / 2, cy + 124);
+
+    const bw = (cw - 64) / 2;
+    registerButton('pause-resume', cx + 24, cy + ch - 74, bw, 48, 'RESUME', 'primary', () => startOrTogglePause());
+    registerButton('pause-restart', cx + 40 + bw, cy + ch - 74, bw, 48, 'RESTART', 'default', () => restartLevel());
+  }
+
+  function drawVictoryOverlay(L) {
+    const mp = L.mazePanel;
+    roundRectPath(mp.x, mp.y, mp.w, mp.h, 12);
+    ctx.fillStyle = 'rgba(4, 24, 32, 0.54)';
+    ctx.fill();
+
+    const cw = Math.min(580, mp.w - 64);
+    const ch = Math.min(430, mp.h - 60);
+    const cx = Math.round(mp.x + (mp.w - cw) / 2);
+    const cy = Math.round(mp.y + (mp.h - ch) / 2);
+
+    // Shadow
+    roundRectPath(cx + 6, cy + 8, cw, ch, 16);
+    ctx.fillStyle = 'rgba(2, 12, 16, 0.58)';
+    ctx.fill();
+
+    // Card
+    roundRectPath(cx, cy, cw, ch, 16);
+    ctx.fillStyle = 'rgba(10, 52, 66, 0.97)';
+    ctx.fill();
+    ctx.strokeStyle = PALETTE.gold;
+    ctx.lineWidth = 2.8;
+    ctx.stroke();
+
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = `900 36px ${FONT_UI}`;
+    ctx.fillStyle = PALETTE.gold;
+    ctx.fillText('LEVEL COMPLETE!', cx + cw / 2, cy + 50);
+
+    ctx.font = `700 16px ${FONT_UI}`;
+    ctx.fillStyle = PALETTE.tealBright;
+    ctx.fillText(levelTitle(state.level), cx + cw / 2, cy + 82);
+
+    // 3 Drawn Gold Stars
+    const starY = cy + 132;
+    for (let i = 0; i < 3; i++) {
+      const sx = cx + cw / 2 + (i - 1) * 74;
+      const r = i === 1 ? 30 : 25;
+      drawStarIcon(sx, starY - (i === 1 ? 5 : 0), r, i < state.stars);
+    }
+
+    // Stat summary grid (2x2)
+    const sBoxX = cx + 32;
+    const sBoxY = cy + 178;
+    const sBoxW = cw - 64;
+    const sGap = 12;
+    const cellW = (sBoxW - sGap) / 2;
+    const cellH = 66;
+
+    const stats = [
+      { label: 'TIME', value: formatTime(state.elapsed), sub: `Par ${formatTime(state.parTime)}`, color: PALETTE.cream },
+      { label: 'STEPS', value: String(state.steps), sub: `Par ${state.parSteps} steps`, color: PALETTE.cream },
+      { label: 'GEMS', value: `${state.gemsCollected} / ${state.gems.length}`, sub: state.gemBonus > 0 ? 'All gems +300!' : '+100 each', color: PALETTE.tealBright },
+      { label: 'FINAL SCORE', value: state.score.toLocaleString('en-US'), sub: `Time bonus +${state.timeBonus}`, color: PALETTE.goldLight },
+    ];
+
+    stats.forEach((st, idx) => {
+      const col = idx % 2;
+      const row = Math.floor(idx / 2);
+      const sx = sBoxX + col * (cellW + sGap);
+      const sy = sBoxY + row * (cellH + sGap);
+
+      roundRectPath(sx, sy, cellW, cellH, 10);
+      ctx.fillStyle = PALETTE.bgInset;
+      ctx.fill();
+      ctx.strokeStyle = idx === 3 ? PALETTE.gold : PALETTE.borderSubtle;
+      ctx.lineWidth = idx === 3 ? 1.8 : 1.2;
+      ctx.stroke();
+
+      ctx.textAlign = 'left';
+      ctx.font = `700 12px ${FONT_UI}`;
+      ctx.fillStyle = PALETTE.mintText;
+      ctx.fillText(st.label, sx + 14, sy + 18);
+
+      ctx.font = `800 22px ${FONT_MONO}`;
+      ctx.fillStyle = st.color;
+      ctx.fillText(st.value, sx + 14, sy + 44);
+
+      ctx.textAlign = 'right';
+      ctx.font = `600 12.5px ${FONT_UI}`;
+      ctx.fillStyle = PALETTE.mintText;
+      ctx.fillText(st.sub, sx + cellW - 12, sy + 45);
+    });
+
+    // Buttons: NEXT LEVEL & REPLAY
+    const bw = (cw - 80) / 2;
+    const by = cy + ch - 72;
+    registerButton('win-next', cx + 32, by, bw, 50, 'NEXT LEVEL (N)', 'primary', () => nextLevel());
+    registerButton('win-replay', cx + 48 + bw, by, bw, 50, 'REPLAY (R)', 'default', () => restartLevel());
+  }
+
+  function render() {
+    if (!layout) return;
+    state.buttons = [];
+
+    ctx.save();
+    ctx.scale(dpr, dpr);
+
+    // Background fill
+    ctx.fillStyle = PALETTE.bgDeep;
+    ctx.fillRect(0, 0, layout.w, layout.h);
+
+    drawTopBar(layout);
+    drawMaze(layout);
+    drawSidebar(layout);
+
+    if (state.mode === 'title') {
+      drawTitleOverlay(layout);
+    } else if (state.mode === 'paused') {
+      drawPauseOverlay(layout);
+    } else if (state.mode === 'win') {
+      drawVictoryOverlay(layout);
+    }
+
+    ctx.restore();
+  }
+
+  // =========================================================================
+  // 12. BOOTSTRAP & REQUESTANIMATIONFRAME LOOP
+  // =========================================================================
+
+  buildLevel(initialParams.level, initialParams.baseSeed, 'title');
+  if (initialParams.shot) {
+    applyShotStaging(initialParams.shot);
+  }
+  resize();
+
+  let lastFrame = performance.now();
+  function frame(now) {
+    const dt = Math.min(0.05, Math.max(0, (now - lastFrame) / 1000));
+    lastFrame = now;
+    stepSimulation(dt);
+    render();
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
